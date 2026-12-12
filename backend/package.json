@@ -8,7 +8,8 @@
     "dev": "nodemon server.js",
     "seed": "node src/scripts/seed.js",
     "seed:demo": "node src/scripts/seedDemoStaff.js",
-    "test": "node --test tests/unitsAndRoles.test.js tests/usersPlacement.test.js tests/indentWorkflow.test.js tests/aoWorkflow.test.js tests/availability.test.js tests/notifications.test.js tests/demoStaffSeed.test.js tests/api.test.js tests/auth_integration.test.js"
+    "report:departments": "node src/scripts/reportDepartmentMismatches.js",
+    "test": "node --test tests/unitsAndRoles.test.js tests/usersPlacement.test.js tests/indentWorkflow.test.js tests/aoWorkflow.test.js tests/availability.test.js tests/notifications.test.js tests/reportDepartmentMismatches.test.js tests/demoStaffSeed.test.js tests/api.test.js tests/auth_integration.test.js"
   },
   "keywords": [],
   "author": "",
