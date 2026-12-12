@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { ROLES } = require('../config/roles');
 
 const deviceSchema = new mongoose.Schema({
   deviceId: { type: String, required: true },
@@ -22,14 +23,25 @@ const userSchema = new mongoose.Schema({
   },
   department: {
     type: String,
-    required: true,
-    trim: true
+    trim: true,
+    default: ''
+  },
+  departments: {
+    type: [String],
+    default: []
   },
   role: {
     type: String,
     required: true,
-    enum: ['faculty', 'staff', 'hod', 'storekeeper', 'admin'],
+    enum: ROLES,
     default: 'faculty'
+  },
+  available: {
+    type: Boolean,
+    default: true
+  },
+  availabilityUpdatedAt: {
+    type: Date
   },
   passwordHash: {
     type: String,
@@ -57,4 +69,19 @@ const userSchema = new mongoose.Schema({
   timestamps: true
 });
 
-module.exports = mongoose.model('User', userSchema);
+userSchema.index(
+  { department: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { role: 'hod', active: true }
+  }
+);
+
+const User = mongoose.model('User', userSchema);
+User.on('index', err => {
+  if (err) {
+    console.warn('[User Index Warning] Failed to build user index:', err.message);
+  }
+});
+
+module.exports = User;

@@ -9,7 +9,8 @@ const mem = {
   items: [],
   indents: [],
   stockTransactions: [],
-  auditLogs: []
+  auditLogs: [],
+  notifications: []
 };
 
 const initialUsers = [
@@ -17,8 +18,10 @@ const initialUsers = [
     _id: 'u001',
     staffId: 'EMP001',
     name: 'Dr. Ramesh Sharma (Admin)',
-    department: 'Administration',
+    department: '',
+    departments: [],
     role: 'admin',
+    available: true,
     mustChangePassword: false,
     email: 'admin@college.edu',
     phone: '+91 9876543201',
@@ -29,8 +32,10 @@ const initialUsers = [
     _id: 'u002',
     staffId: 'SK001',
     name: 'Rajesh Kumar (Storekeeper)',
-    department: 'Central Stores',
+    department: '',
+    departments: [],
     role: 'storekeeper',
+    available: true,
     mustChangePassword: false,
     email: 'stores@college.edu',
     phone: '+91 9876543202',
@@ -38,11 +43,27 @@ const initialUsers = [
     active: true
   },
   {
+    _id: 'u006',
+    staffId: 'AO01',
+    name: 'AO Officer',
+    department: '',
+    departments: [],
+    role: 'ao',
+    available: true,
+    mustChangePassword: false,
+    email: 'ao@college.edu',
+    phone: '+91 9876543204',
+    devices: [{ deviceId: 'dev-ao-pc', label: 'AO Workstation', approved: true, registeredAt: new Date() }],
+    active: true
+  },
+  {
     _id: 'u003',
     staffId: 'HOD01',
     name: 'Dr. Ananya Rao (HOD CSE)',
-    department: 'Computer Science',
+    department: 'CSE',
+    departments: ['CSE'],
     role: 'hod',
+    available: true,
     mustChangePassword: false,
     email: 'hod.cse@college.edu',
     phone: '+91 9876543203',
@@ -50,11 +71,27 @@ const initialUsers = [
     active: true
   },
   {
+    _id: 'u007',
+    staffId: 'HOD02',
+    name: 'Dr. Vikram Menon (HOD ECE)',
+    department: 'ECE',
+    departments: ['ECE'],
+    role: 'hod',
+    available: true,
+    mustChangePassword: false,
+    email: 'hod.ece@college.edu',
+    phone: '+91 9876543205',
+    devices: [{ deviceId: 'dev-hod-ece', label: 'Pixel 9', approved: true, registeredAt: new Date() }],
+    active: true
+  },
+  {
     _id: 'u004',
     staffId: 'FAC101',
     name: 'Prof. Aditya Verma',
-    department: 'Computer Science',
+    department: 'CSE',
+    departments: ['CSE', 'AIDS'],
     role: 'faculty',
+    available: true,
     mustChangePassword: false,
     email: 'aditya.v@college.edu',
     phone: '+91 9876543210',
@@ -65,12 +102,28 @@ const initialUsers = [
     _id: 'u005',
     staffId: 'FAC102',
     name: 'Dr. Meera Patel',
-    department: 'Mechanical Engineering',
+    department: 'MECH',
+    departments: ['MECH'],
     role: 'faculty',
+    available: true,
     mustChangePassword: false,
     email: 'meera.p@college.edu',
     phone: '+91 9876543220',
     devices: [{ deviceId: 'dev-phone-meera', label: 'Samsung S22', approved: true, registeredAt: new Date() }],
+    active: true
+  },
+  {
+    _id: 'u008',
+    staffId: 'STF101',
+    name: 'Suresh Nair',
+    department: 'Accounting',
+    departments: ['Accounting'],
+    role: 'staff',
+    available: true,
+    mustChangePassword: false,
+    email: 'suresh.n@college.edu',
+    phone: '+91 9876543206',
+    devices: [{ deviceId: 'dev-phone-suresh', label: 'Redmi Note 13', approved: true, registeredAt: new Date() }],
     active: true
   }
 ];
@@ -210,7 +263,7 @@ function initMemoryStore() {
       _id: 'ind001',
       indentNo: 'IND-2026-000101',
       requester: 'u004', // Prof. Aditya
-      department: 'Computer Science',
+      department: 'CSE',
       items: [
         { item: 'i001', nameSnapshot: 'A4 Copier Paper 75GSM', unit: 'ream', qtyRequested: 2, qtyIssued: 0 },
         { item: 'i006', nameSnapshot: 'Whiteboard Marker Set (4 Colors)', unit: 'set', qtyRequested: 1, qtyIssued: 0 }
@@ -229,7 +282,7 @@ function initMemoryStore() {
       _id: 'ind002',
       indentNo: 'IND-2026-000100',
       requester: 'u005', // Dr. Meera
-      department: 'Mechanical Engineering',
+      department: 'MECH',
       items: [
         { item: 'i002', nameSnapshot: 'Blue Ballpoint Pen (Box of 20)', unit: 'box', qtyRequested: 1, qtyIssued: 1 },
         { item: 'i005', nameSnapshot: 'Box File (Spring Type)', unit: 'piece', qtyRequested: 4, qtyIssued: 4 }
@@ -282,6 +335,8 @@ function initMemoryStore() {
       at: new Date()
     }
   ];
+
+  mem.notifications = [];
 }
 
 // Populate development in-memory store immediately on module load
