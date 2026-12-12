@@ -348,3 +348,121 @@ exports.resetPassword = async (req, res, next) => {
     next(err);
   }
 };
+
+async function applyHodAvailabilityChange({ targetUser, available, actorId, req }) {
+  const currentAvailable = targetUser.available !== false;
+  if (currentAvailable === available) {
+    return {
+      changed: false,
+      available: currentAvailable,
+      availabilityUpdatedAt: targetUser.availabilityUpdatedAt || null
+    };
+  }
+
+  const now = new Date();
+  targetUser.available = available;
+  targetUser.availabilityUpdatedAt = now;
+
+  if (isConnected()) {
+    await User.findByIdAndUpdate(targetUser._id, {
+      $set: { available, availabilityUpdatedAt: now }
+    });
+  }
+
+  await logAction({
+    actorId,
+    action: 'HOD_AVAILABILITY_CHANGE',
+    details: {
+      targetUserId: targetUser._id,
+      staffId: targetUser.staffId,
+      department: targetUser.department,
+      available
+    },
+    req
+  });
+
+  return {
+    changed: true,
+    available,
+    availabilityUpdatedAt: now
+  };
+}
+
+exports.updateMyAvailability = async (req, res, next) => {
+  try {
+    const { available } = req.body || {};
+    if (typeof available !== 'boolean') {
+      return res.status(400).json({ message: 'available must be a boolean' });
+    }
+
+    let user = null;
+    if (isConnected()) {
+      user = await User.findById(req.user._id);
+    } else {
+      user = mem.users.find(u => u._id === req.user._id);
+    }
+
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const result = await applyHodAvailabilityChange({
+      targetUser: user,
+      available,
+      actorId: req.user._id,
+      req
+    });
+
+    res.json({
+      data: {
+        available: result.available,
+        availabilityUpdatedAt: result.availabilityUpdatedAt
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.updateUserAvailability = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { available } = req.body || {};
+
+    if (typeof available !== 'boolean') {
+      return res.status(400).json({ message: 'available must be a boolean' });
+    }
+
+    if (isConnected() && !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid user ID format' });
+    }
+
+    let targetUser = null;
+    if (isConnected()) {
+      targetUser = await User.findById(id);
+    } else {
+      targetUser = mem.users.find(u => u._id === id);
+    }
+
+    if (!targetUser) return res.status(404).json({ message: 'User not found' });
+
+    if (targetUser.role !== 'hod') {
+      return res.status(400).json({ message: 'Availability can only be updated for HOD users.' });
+    }
+
+    const result = await applyHodAvailabilityChange({
+      targetUser,
+      available,
+      actorId: req.user._id,
+      req
+    });
+
+    res.json({
+      data: {
+        userId: targetUser._id,
+        available: result.available,
+        availabilityUpdatedAt: result.availabilityUpdatedAt
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+};
