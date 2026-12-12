@@ -4,6 +4,7 @@ const { isConnected } = require('../config/db');
 const User = require('../models/User');
 const { mem } = require('../services/store');
 const { logAction } = require('../services/auditService');
+const { notifyHodAvailabilityChanged } = require('../services/notificationService');
 const { isValidRole } = require('../config/roles');
 const { normalizeUserPlacement } = require('../utils/userPlacement');
 
@@ -380,6 +381,8 @@ async function applyHodAvailabilityChange({ targetUser, available, actorId, req 
     },
     req
   });
+
+  await notifyHodAvailabilityChanged({ hodUser: targetUser, available, actorId });
 
   return {
     changed: true,

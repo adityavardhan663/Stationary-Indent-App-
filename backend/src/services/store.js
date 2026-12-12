@@ -9,7 +9,8 @@ const mem = {
   items: [],
   indents: [],
   stockTransactions: [],
-  auditLogs: []
+  auditLogs: [],
+  notifications: []
 };
 
 const initialUsers = [
@@ -334,6 +335,8 @@ function initMemoryStore() {
       at: new Date()
     }
   ];
+
+  mem.notifications = [];
 }
 
 // Populate development in-memory store immediately on module load

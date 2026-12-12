@@ -7,6 +7,13 @@ const StockTransaction = require('../models/StockTransaction');
 const User = require('../models/User');
 const { mem } = require('../services/store');
 const { logAction } = require('../services/auditService');
+const {
+  notifyIndentCreated,
+  notifyHodApproved,
+  notifyAoApproved,
+  notifyIndentRejected,
+  notifyIndentIssued
+} = require('../services/notificationService');
 const { generateIndentNumber, resyncMongoCounter } = require('../utils/indentNumber');
 const {
   getActiveHodsForDepartment,
@@ -579,6 +586,8 @@ exports.createIndent = async (req, res, next) => {
       req
     });
 
+    await notifyIndentCreated({ indent: createdIndent, actorId: req.user._id });
+
     res.status(201).json({
       data: serializeIndent(createdIndent, { populateRequester: false })
     });
@@ -758,6 +767,8 @@ exports.hodApproveIndent = async (req, res, next) => {
       req
     });
 
+    await notifyHodApproved({ indent: updated, actorId: req.user._id });
+
     const serialized = serializeIndent(updated);
     res.json({
       data: {
@@ -821,6 +832,13 @@ async function executeHodReject(req, res, next, rawReason) {
         reason: reasonRes.reason
       },
       req
+    });
+
+    await notifyIndentRejected({
+      indent: updated,
+      stage: 'HOD',
+      reason: reasonRes.reason,
+      actorId: req.user._id
     });
 
     const serialized = serializeIndent(updated);
@@ -890,6 +908,8 @@ exports.aoApproveIndent = async (req, res, next) => {
       req
     });
 
+    await notifyAoApproved({ indent: updated, actorId: req.user._id });
+
     const serialized = serializeIndent(updated);
     res.json({
       data: {
@@ -954,6 +974,13 @@ async function executeAoReject(req, res, next, rawReason) {
         reason: reasonRes.reason
       },
       req
+    });
+
+    await notifyIndentRejected({
+      indent: updated,
+      stage: 'AO',
+      reason: reasonRes.reason,
+      actorId: req.user._id
     });
 
     const serialized = serializeIndent(updated);
@@ -1202,6 +1229,8 @@ exports.issueIndent = async (req, res, next) => {
       details: { indentNo: claimed.indentNo, issuedBy: req.user.staffId },
       req
     });
+
+    await notifyIndentIssued({ indent: claimed, actorId: req.user._id });
 
     const serialized = serializeIndent(claimed);
     res.json({
