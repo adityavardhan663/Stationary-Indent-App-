@@ -75,7 +75,7 @@ test('Multi-User Authentication & Authorization Scenario Verification', async (t
     assert.ok(res.body.data.token);
     assert.strictEqual(res.body.data.user.staffId, 'HOD01');
     assert.strictEqual(res.body.data.user.role, 'hod');
-    assert.strictEqual(res.body.data.user.department, 'Computer Science');
+    assert.strictEqual(res.body.data.user.department, 'CSE');
     assert.strictEqual(res.body.data.user.passwordHash, undefined);
     hodToken = res.body.data.token;
   });

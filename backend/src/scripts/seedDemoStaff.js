@@ -6,7 +6,8 @@ const User = require('../models/User');
 const DEMO_STAFF_DEFAULTS = {
   staffId: 'STAFF001',
   name: 'Demo Staff Member',
-  department: 'General Staff',
+  department: 'Accounting',
+  departments: ['Accounting'],
   role: 'staff',
   mustChangePassword: false,
   email: 'staff.demo@college.edu',

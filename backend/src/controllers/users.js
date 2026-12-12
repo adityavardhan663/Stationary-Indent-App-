@@ -4,6 +4,27 @@ const { isConnected } = require('../config/db');
 const User = require('../models/User');
 const { mem } = require('../services/store');
 const { logAction } = require('../services/auditService');
+const { isValidRole } = require('../config/roles');
+const { normalizeUserPlacement } = require('../utils/userPlacement');
+
+async function hasActiveHodConflict(department, excludeUserId = null) {
+  if (!department) return false;
+  if (isConnected()) {
+    const query = { role: 'hod', active: true, department };
+    if (excludeUserId) {
+      query._id = { $ne: excludeUserId };
+    }
+    const found = await User.findOne(query).select('_id');
+    return Boolean(found);
+  }
+  return mem.users.some(
+    u =>
+      u.role === 'hod' &&
+      u.active === true &&
+      u.department === department &&
+      (!excludeUserId || String(u._id) !== String(excludeUserId))
+  );
+}
 
 exports.getUsers = async (req, res, next) => {
   try {
@@ -21,12 +42,28 @@ exports.getUsers = async (req, res, next) => {
 
 exports.createUser = async (req, res, next) => {
   try {
-    const { staffId, name, department, role, email, phone, tempPassword } = req.body;
-    if (!staffId || !name || !department) {
-      return res.status(400).json({ message: 'Staff ID, Name, and Department are required' });
+    const { staffId, name, department, departments, role, email, phone, tempPassword } = req.body;
+    if (!staffId || typeof staffId !== 'string' || !staffId.trim() || !name || typeof name !== 'string' || !name.trim()) {
+      return res.status(400).json({ message: 'Staff ID and Name are required' });
+    }
+
+    const targetRole = role === undefined ? 'faculty' : role;
+    const placement = normalizeUserPlacement({ role: targetRole, department, departments });
+    if (placement.error) {
+      return res.status(400).json({ message: placement.error });
     }
 
     const cleanStaffId = staffId.trim().toUpperCase();
+
+    if (targetRole === 'hod') {
+      const conflict = await hasActiveHodConflict(placement.department);
+      if (conflict) {
+        return res.status(409).json({
+          message: `An active Head of Department already exists for ${placement.department}.`
+        });
+      }
+    }
+
     const passwordHash = await bcrypt.hash(tempPassword || 'Password@123', 10);
 
     let newUser = null;
@@ -35,28 +72,44 @@ exports.createUser = async (req, res, next) => {
       const existing = await User.findOne({ staffId: cleanStaffId });
       if (existing) return res.status(400).json({ message: 'User with this Staff ID already exists' });
 
-      newUser = await User.create({
-        staffId: cleanStaffId,
-        name: name.trim(),
-        department: department.trim(),
-        role: role || 'faculty',
-        email: email?.trim(),
-        phone: phone?.trim(),
-        passwordHash,
-        mustChangePassword: true,
-        devices: [],
-        active: true
-      });
+      try {
+        newUser = await User.create({
+          staffId: cleanStaffId,
+          name: name.trim(),
+          department: placement.department,
+          departments: placement.departments,
+          role: targetRole,
+          available: true,
+          email: email?.trim(),
+          phone: phone?.trim(),
+          passwordHash,
+          mustChangePassword: true,
+          devices: [],
+          active: true
+        });
+      } catch (err) {
+        if (err && err.code === 11000) {
+          if (err.keyPattern?.department || (err.message && err.message.includes('department'))) {
+            return res.status(409).json({
+              message: `An active Head of Department already exists for ${placement.department}.`
+            });
+          }
+          return res.status(400).json({ message: 'User with this Staff ID already exists' });
+        }
+        throw err;
+      }
     } else {
       const existing = mem.users.find(u => u.staffId === cleanStaffId);
       if (existing) return res.status(400).json({ message: 'User with this Staff ID already exists' });
 
       newUser = {
-        _id: 'u' + Date.now(),
+        _id: 'u' + Date.now() + Math.random().toString(36).slice(2, 5),
         staffId: cleanStaffId,
         name: name.trim(),
-        department: department.trim(),
-        role: role || 'faculty',
+        department: placement.department,
+        departments: placement.departments,
+        role: targetRole,
+        available: true,
         email: email?.trim(),
         phone: phone?.trim(),
         passwordHash,
@@ -72,7 +125,12 @@ exports.createUser = async (req, res, next) => {
     await logAction({
       actorId: req.user._id,
       action: 'USER_CREATED',
-      details: { staffId: cleanStaffId, role: newUser.role },
+      details: {
+        staffId: cleanStaffId,
+        role: newUser.role,
+        department: newUser.department,
+        departments: newUser.departments
+      },
       req
     });
 
@@ -86,19 +144,95 @@ exports.createUser = async (req, res, next) => {
 exports.updateUser = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, department, role, active, email, phone } = req.body;
+    const body = req.body || {};
+
+    if (isConnected() && !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid user ID format' });
+    }
+
+    let existing = null;
+    if (isConnected()) {
+      existing = await User.findById(id);
+    } else {
+      existing = mem.users.find(u => u._id === id);
+    }
+
+    if (!existing) return res.status(404).json({ message: 'User not found' });
+
+    const hasOwn = key => Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
+
+    if (hasOwn('role') && !isValidRole(body.role)) {
+      return res.status(400).json({ message: 'Invalid role.' });
+    }
+
+    if (hasOwn('active') && typeof body.active !== 'boolean') {
+      return res.status(400).json({ message: 'active must be a boolean' });
+    }
+
+    const nextRole = hasOwn('role') ? body.role : existing.role;
+    const nextActive = hasOwn('active') ? body.active : existing.active;
+
+    const hasRole = hasOwn('role');
+    const hasDept = hasOwn('department');
+    const hasDepts = hasOwn('departments');
+
+    let placement = null;
+    if (hasRole || hasDept || hasDepts) {
+      placement = normalizeUserPlacement({
+        role: nextRole,
+        department: hasDept ? body.department : existing.department,
+        departments: hasDepts ? body.departments : (hasDept ? undefined : existing.departments)
+      });
+      if (placement.error) {
+        return res.status(400).json({ message: placement.error });
+      }
+    }
+
+    const targetDept = placement ? placement.department : existing.department;
+
+    if (nextRole === 'hod' && nextActive === true) {
+      const conflict = await hasActiveHodConflict(targetDept, existing._id);
+      if (conflict) {
+        return res.status(409).json({
+          message: `An active Head of Department already exists for ${targetDept}.`
+        });
+      }
+    }
+
+    const updates = {};
+    if (hasOwn('name')) updates.name = typeof body.name === 'string' ? body.name.trim() : body.name;
+    if (hasOwn('email')) updates.email = typeof body.email === 'string' ? body.email.trim() : body.email;
+    if (hasOwn('phone')) updates.phone = typeof body.phone === 'string' ? body.phone.trim() : body.phone;
+    if (hasOwn('active')) updates.active = body.active;
+    if (hasOwn('role')) updates.role = body.role;
+    if (placement) {
+      updates.department = placement.department;
+      updates.departments = placement.departments;
+    }
 
     let user = null;
     if (isConnected()) {
-      user = await User.findByIdAndUpdate(
-        id,
-        { name, department, role, active, email, phone },
-        { new: true }
-      ).select('-passwordHash');
+      try {
+        user = await User.findByIdAndUpdate(
+          id,
+          { $set: updates },
+          { new: true, runValidators: true }
+        ).select('-passwordHash');
+      } catch (err) {
+        if (err && err.code === 11000) {
+          return res.status(409).json({
+            message: `An active Head of Department already exists for ${targetDept}.`
+          });
+        }
+        if (err && err.name === 'ValidationError') {
+          return res.status(400).json({ message: err.message });
+        }
+        throw err;
+      }
     } else {
       const idx = mem.users.findIndex(u => u._id === id);
       if (idx !== -1) {
-        mem.users[idx] = { ...mem.users[idx], name, department, role, active, email, phone };
+        mem.users[idx] = { ...mem.users[idx], ...updates, updatedAt: new Date() };
         const { passwordHash, ...safe } = mem.users[idx];
         user = safe;
       }

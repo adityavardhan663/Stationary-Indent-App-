@@ -82,8 +82,12 @@ exports.login = async (req, res, next) => {
           id: user._id,
           staffId: user.staffId,
           name: user.name,
-          department: user.department,
+          department: user.department ?? '',
+          departments: Array.isArray(user.departments)
+            ? user.departments
+            : (user.department ? [user.department] : []),
           role: user.role,
+          available: user.available !== false,
           mustChangePassword: Boolean(user.mustChangePassword),
           email: user.email,
           phone: user.phone,
@@ -159,6 +163,11 @@ exports.getMe = async (req, res, next) => {
 
     const userData = user.toObject ? user.toObject() : { ...user };
     delete userData.passwordHash;
+    if (userData.department === undefined) userData.department = '';
+    if (!Array.isArray(userData.departments)) {
+      userData.departments = userData.department ? [userData.department] : [];
+    }
+    if (userData.available === undefined) userData.available = true;
 
     res.json({ data: userData });
   } catch (err) {

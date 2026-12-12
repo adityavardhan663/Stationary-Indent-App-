@@ -184,7 +184,8 @@ test('Phase 5B - Development Demo Staff Account Seeding with Host Safety', async
     assert.equal(res.skipped, false);
     assert.equal(res.user.staffId, 'STAFF001');
     assert.equal(res.user.role, 'staff');
-    assert.equal(res.user.department, 'General Staff');
+    assert.equal(res.user.department, 'Accounting');
+    assert.deepEqual(res.user.departments, ['Accounting']);
     assert.equal(res.user.active, true);
     assert.equal(res.user.mustChangePassword, false);
 
