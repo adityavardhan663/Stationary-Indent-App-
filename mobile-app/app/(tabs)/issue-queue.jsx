@@ -12,7 +12,9 @@ import { useLocalSearchParams } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
+import { formatPersonWithBranch } from '../../src/constants/departments';
 import StatusBadge from '../../src/components/StatusBadge';
+import DepartmentBadge from '../../src/components/DepartmentBadge';
 import StatusTimeline from '../../src/components/StatusTimeline';
 import Card from '../../src/components/Card';
 import ScreenHeader from '../../src/components/ScreenHeader';
@@ -290,11 +292,12 @@ export default function IssueQueueScreen() {
                 <View style={{ flex: 1, paddingRight: spacing.sm }}>
                   <Text style={styles.indentNo}>{item.indentNo}</Text>
                   <Text style={styles.requesterInfo}>
-                    {item.requester?.name || 'Staff'} ({item.requester?.staffId || 'ID'})
+                    {formatPersonWithBranch(item.requester, 'Staff')} ({item.requester?.staffId || 'ID'})
                   </Text>
-                  <Text style={styles.departmentText}>
-                    🏛️ {item.department || item.requester?.department || 'Department'}
-                  </Text>
+                  <DepartmentBadge
+                    department={item.department || item.requester?.department || 'Department'}
+                    style={styles.deptBadge}
+                  />
                 </View>
 
                 <View style={styles.badgeCol}>
@@ -494,6 +497,9 @@ const styles = StyleSheet.create({
     fontSize: typography.xs,
     fontWeight: '600',
     marginTop: 2
+  },
+  deptBadge: {
+    marginTop: spacing.xs
   },
   badgeCol: {
     alignItems: 'flex-end',

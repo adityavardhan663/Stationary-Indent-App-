@@ -13,6 +13,7 @@ import { getSecureToken } from '../../src/auth/storage';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
 import StatusTimeline from '../../src/components/StatusTimeline';
 import StatusBadge from '../../src/components/StatusBadge';
+import DepartmentBadge from '../../src/components/DepartmentBadge';
 import Card from '../../src/components/Card';
 import EmptyState from '../../src/components/EmptyState';
 import LoadingState from '../../src/components/LoadingState';
@@ -119,7 +120,7 @@ export default function HistoryScreen() {
               activeBorder={isUrgent ? colors.dangerBorder : null}>
               {/* Card Header: Indent No & Status */}
               <View style={styles.headerRow}>
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, paddingRight: spacing.sm }}>
                   <Text style={styles.indentNo}>{item.indentNo}</Text>
                   <Text style={styles.date}>
                     {new Date(item.createdAt).toLocaleString('en-GB', {
@@ -131,6 +132,12 @@ export default function HistoryScreen() {
                       hour12: true
                     })}
                   </Text>
+                  {item.department || item.requester?.department ? (
+                    <DepartmentBadge
+                      department={item.department || item.requester?.department}
+                      style={styles.deptBadge}
+                    />
+                  ) : null}
                 </View>
 
                 <View style={styles.badgesCol}>
@@ -257,6 +264,9 @@ const styles = StyleSheet.create({
     color: colors.textDim,
     fontSize: typography.xs,
     marginTop: 2
+  },
+  deptBadge: {
+    marginTop: spacing.xs
   },
   badgesCol: {
     flexDirection: 'row',

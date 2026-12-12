@@ -10,6 +10,7 @@ import {
 import { useRouter, useFocusEffect } from 'expo-router';
 import { getSecureToken } from '../../src/auth/storage';
 import client from '../../src/api/client';
+import { formatPersonWithBranch } from '../../src/constants/departments';
 import { colors, radii, spacing, typography } from '../../src/theme';
 import Card from '../../src/components/Card';
 import StatusBadge from '../../src/components/StatusBadge';
@@ -137,7 +138,7 @@ export default function HomeScreen() {
   const getRoleDisplay = () => {
     switch (role) {
       case 'ao':
-        return 'ADMIN OFFICE (AO)';
+        return 'ADMIN OFFICE (APPROVER)';
       case 'hod':
         return 'HOD';
       case 'storekeeper':
@@ -151,6 +152,16 @@ export default function HomeScreen() {
         return user?.role ? user.role.toUpperCase() : 'MEMBER';
     }
   };
+
+  const hodBranch =
+    user?.department ||
+    (Array.isArray(user?.departments) && user.departments[0]) ||
+    'Department';
+  const hodAvailable = user?.available !== undefined ? Boolean(user.available) : true;
+  const memberUnits =
+    Array.isArray(user?.departments) && user.departments.length > 0
+      ? user.departments.join(', ')
+      : user?.department || 'Department';
 
   return (
     <ScrollView
@@ -168,7 +179,9 @@ export default function HomeScreen() {
         <View style={styles.welcomeHeaderRow}>
           <View style={styles.welcomeTextGroup}>
             <Text style={styles.greeting}>{getGreeting()}</Text>
-            <Text style={styles.userName}>{user?.name || 'Staff Member'}</Text>
+            <Text style={styles.userName}>
+              {formatPersonWithBranch(user, 'Staff Member')}
+            </Text>
           </View>
           <View
             style={[
@@ -183,9 +196,30 @@ export default function HomeScreen() {
 
         <View style={styles.deptRow}>
           <Text style={styles.deptIcon}>🏛️</Text>
-          <Text style={styles.deptText}>
-            {user?.department || 'Department'} &bull; Staff ID: {user?.staffId || 'N/A'}
-          </Text>
+          {isHod ? (
+            <View style={styles.hodHeaderMeta}>
+              <Text style={styles.deptText}>HOD · {hodBranch}</Text>
+              <View style={styles.availabilityPill}>
+                <View
+                  style={[
+                    styles.availabilityDot,
+                    hodAvailable ? styles.dotAvailable : styles.dotUnavailable
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.availabilityText,
+                    hodAvailable ? styles.textAvailable : styles.textUnavailable
+                  ]}>
+                  {hodAvailable ? 'Available' : 'Unavailable'}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <Text style={styles.deptText}>
+              {isAo ? 'Admin Office (Approver)' : memberUnits} &bull; Staff ID: {user?.staffId || 'N/A'}
+            </Text>
+          )}
         </View>
       </Card>
 
@@ -459,6 +493,44 @@ const styles = StyleSheet.create({
     color: colors.primaryLight,
     fontSize: typography.sm,
     fontWeight: '600'
+  },
+  hodHeaderMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.sm
+  },
+  availabilityPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.backgroundElevated,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  availabilityDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.full,
+    marginRight: spacing.xs
+  },
+  dotAvailable: {
+    backgroundColor: colors.successLight
+  },
+  dotUnavailable: {
+    backgroundColor: colors.dangerLight
+  },
+  availabilityText: {
+    fontSize: typography.xs,
+    fontWeight: '700'
+  },
+  textAvailable: {
+    color: colors.successLight
+  },
+  textUnavailable: {
+    color: colors.dangerLight
   },
 
   // HOD card

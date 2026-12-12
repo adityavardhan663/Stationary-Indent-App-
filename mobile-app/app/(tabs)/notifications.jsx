@@ -13,11 +13,13 @@ import {
   getNotifications,
   markNotificationRead,
   markAllNotificationsRead,
-  resolveNotificationTarget
+  resolveNotificationTarget,
+  extractNotificationDepartment
 } from '../../src/api/notifications';
 import { getSecureToken } from '../../src/auth/storage';
 import { useNotifications } from '../../src/context/NotificationContext';
 import Card from '../../src/components/Card';
+import DepartmentBadge from '../../src/components/DepartmentBadge';
 import ScreenHeader from '../../src/components/ScreenHeader';
 import EmptyState from '../../src/components/EmptyState';
 import LoadingState from '../../src/components/LoadingState';
@@ -187,6 +189,7 @@ export default function NotificationsScreen() {
         }
         renderItem={({ item }) => {
           const isRead = Boolean(item.read || item.isRead);
+          const dept = extractNotificationDepartment(item);
 
           return (
             <Card
@@ -209,6 +212,8 @@ export default function NotificationsScreen() {
                       </View>
                     )}
                   </View>
+
+                  {dept ? <DepartmentBadge department={dept} style={styles.deptBadge} /> : null}
 
                   {item.message ? (
                     <Text style={styles.message}>{item.message}</Text>
@@ -307,6 +312,9 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontSize: 9,
     fontWeight: '800'
+  },
+  deptBadge: {
+    marginTop: spacing.xs
   },
   message: {
     color: colors.textMuted,

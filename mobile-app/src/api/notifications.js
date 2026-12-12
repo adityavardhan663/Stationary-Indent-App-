@@ -2,13 +2,23 @@ import client from './client';
 
 /**
  * Fetches all notifications for the current user (newest first).
+ * Handles { data, total }, { data: [...] }, { notifications: [...] }, or bare array.
  * Fails silently with [] if the backend endpoint returns 404.
  */
 export async function getNotifications() {
   try {
     const res = await client.get('/notifications');
-    const list = res.data?.data ?? res.data?.notifications ?? (Array.isArray(res.data) ? res.data : []);
-    if (!Array.isArray(list)) return [];
+    const payload = res.data;
+    let list = [];
+    if (Array.isArray(payload)) {
+      list = payload;
+    } else if (Array.isArray(payload?.data)) {
+      list = payload.data;
+    } else if (Array.isArray(payload?.notifications)) {
+      list = payload.notifications;
+    } else if (Array.isArray(payload?.data?.notifications)) {
+      list = payload.data.notifications;
+    }
     return [...list].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
   } catch (err) {
     if (err.response?.status === 404) {
@@ -20,17 +30,20 @@ export async function getNotifications() {
 
 /**
  * Fetches unread notification count for the current user.
- * Fails silently with 0 on 404 or transient polling errors.
+ * Handles { data: { count } }, { count }, or bare number.
+ * Fails silently with 0 on 404.
  */
 export async function getUnreadCount() {
   try {
     const res = await client.get('/notifications/unread-count');
+    const payload = res.data;
+    if (typeof payload === 'number') return payload;
     const raw =
-      res.data?.data?.count ??
-      res.data?.data?.unreadCount ??
-      res.data?.count ??
-      res.data?.unreadCount ??
-      (typeof res.data?.data === 'number' ? res.data.data : 0);
+      payload?.data?.count ??
+      payload?.data?.unreadCount ??
+      payload?.count ??
+      payload?.unreadCount ??
+      (typeof payload?.data === 'number' ? payload.data : 0);
     return Number(raw) || 0;
   } catch (err) {
     if (err.response?.status === 404) {
@@ -72,20 +85,65 @@ export async function markAllNotificationsRead() {
 }
 
 /**
+ * Extracts indent ID whether the notification field is a string ID or a populated object.
+ */
+export function extractNotificationIndentId(notification) {
+  if (!notification) return null;
+  const candidate =
+    notification.indentId ??
+    notification.indent ??
+    notification.relatedId ??
+    notification.data?.indentId ??
+    notification.data?.indent ??
+    null;
+
+  if (!candidate) return null;
+  if (typeof candidate === 'object') {
+    return candidate._id || candidate.id ? String(candidate._id || candidate.id) : null;
+  }
+  return String(candidate);
+}
+
+/**
+ * Extracts department/unit from a notification record if available.
+ */
+export function extractNotificationDepartment(notification) {
+  if (!notification) return null;
+  return (
+    notification.department ||
+    notification.indent?.department ||
+    notification.indentId?.department ||
+    notification.data?.department ||
+    null
+  );
+}
+
+/**
  * Determines which tab screen to open when a user taps a notification.
  */
 export function resolveNotificationTarget(notification, userRole) {
   const role = (userRole || '').toLowerCase();
   const type = String(notification?.type || notification?.event || '').toUpperCase();
-  const status = String(notification?.indentStatus || notification?.status || '').toUpperCase();
-  const indentId =
-    notification?.indentId ||
-    notification?.relatedId ||
-    notification?.indent?._id ||
-    notification?.data?.indentId ||
-    null;
+  const titleAndMsg = `${notification?.title || ''} ${notification?.message || ''}`.toLowerCase();
+  const status = String(
+    notification?.indentStatus ||
+      notification?.status ||
+      notification?.indent?.status ||
+      ''
+  ).toUpperCase();
+  const indentId = extractNotificationIndentId(notification);
+  const params = indentId ? { indentId } : undefined;
 
-  const params = indentId ? { indentId: String(indentId) } : undefined;
+  // AO availability notifications always open Approvals for AO / Admin
+  const isAvailabilityNotif =
+    type.includes('AVAILABILITY') ||
+    type.includes('UNAVAILABLE') ||
+    titleAndMsg.includes('unavailable') ||
+    titleAndMsg.includes('availability');
+
+  if (isAvailabilityNotif && (role === 'ao' || role === 'admin')) {
+    return { pathname: '/(tabs)/approvals', params };
+  }
 
   if (role === 'storekeeper') {
     return { pathname: '/(tabs)/issue-queue', params };

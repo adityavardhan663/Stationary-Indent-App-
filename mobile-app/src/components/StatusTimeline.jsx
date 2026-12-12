@@ -1,6 +1,7 @@
 import React from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import { parseIndentDetails } from '../utils/indentDetails';
+import { formatPersonWithBranch } from '../constants/departments';
 import { colors, radii, spacing, typography } from '../theme';
 
 /**
@@ -28,20 +29,15 @@ export function formatTimelineDate(dateValue) {
  * Sanitizes a person field. If populated as an object, extracts name or staffId.
  * If raw database ID (Mongo ObjectId or memory id), displays a friendly role title instead.
  */
-function formatPersonName(person, fallbackRole = 'Staff') {
+function formatPersonName(person, fallbackRole = 'Staff', forceHodBranch = null) {
   if (!person) return fallbackRole;
   if (typeof person === 'object') {
-    if (person.name) return person.name;
-    if (person.staffId) return `${fallbackRole} (${person.staffId})`;
-    return fallbackRole;
+    const normalized = forceHodBranch
+      ? { ...person, role: person.role || 'hod', department: person.department || forceHodBranch }
+      : person;
+    return formatPersonWithBranch(normalized, fallbackRole);
   }
-  if (typeof person === 'string') {
-    if (/^[0-9a-fA-F]{24}$/.test(person) || /^u\d+$/.test(person) || /^[0-9a-fA-F-]{36}$/.test(person)) {
-      return fallbackRole;
-    }
-    return person;
-  }
-  return fallbackRole;
+  return formatPersonWithBranch(person, fallbackRole);
 }
 
 /**
@@ -62,18 +58,13 @@ function extractRejectionReason(indent, fallback = 'Declined during review') {
 }
 
 /**
- * Generates the 4-step workflow states based on indent status and fields:
- * Requested -> HOD approval -> Admin Office approval -> Issued by store
- * - REQUESTED: HOD is current
- * - HOD_APPROVED: HOD done, Admin Office is current
- * - APPROVED: HOD & AO done, Issued is current ("Waiting for the store")
- * - ISSUED: all 4 steps done
- * - REJECTED: red at rejectedStage ('HOD' or 'AO') with the reason
- * - CANCELLED: final step shows Cancelled in red
+ * Generates the 4-step workflow states:
+ * Requested -> HOD approval -> Admin Office (Approver) -> Issued by store
  */
 function buildTimelineSteps(indent) {
   const steps = [];
   const status = (indent.status || 'REQUESTED').toUpperCase();
+  const stage = indent.stage ? String(indent.stage).toUpperCase() : '';
   const requesterName = formatPersonName(indent.requester, 'Requester');
   const confirmMethod =
     indent.confirmation?.method === 'pin' ? 'PIN / Passcode' : 'Biometric Fingerprint';
@@ -99,17 +90,18 @@ function buildTimelineSteps(indent) {
 
   // 2. HOD Approval Step
   const hodPerson = indent.hodApprovedBy || (status === 'HOD_APPROVED' ? indent.approvedBy : null);
-  const hodName = formatPersonName(hodPerson, 'Department Head');
+  const hodName = formatPersonName(hodPerson, 'Department Head', indent.department);
 
   if (isRejectedAtHod) {
     const rejectorName = formatPersonName(
       indent.rejectedBy || indent.hodApprovedBy || indent.approvedBy,
-      'Department Head'
+      'Department Head',
+      indent.department
     );
     const reason = extractRejectionReason(indent, 'Declined by Department Head');
     steps.push({
       key: 'hod',
-      title: 'HOD Approval: Rejected',
+      title: 'HOD approval: Rejected',
       state: 'rejected',
       timestamp: formatTimelineDate(indent.rejectedAt || indent.updatedAt || indent.approvedAt),
       who: rejectorName,
@@ -120,40 +112,57 @@ function buildTimelineSteps(indent) {
     return steps;
   }
 
+  const isHodNeutralStep = (status === 'APPROVED' || status === 'ISSUED') && !indent.hodApprovedAt;
   const isHodDone =
     status === 'HOD_APPROVED' ||
     status === 'APPROVED' ||
     status === 'ISSUED' ||
     isRejectedAtAo;
 
-  steps.push({
-    key: 'hod',
-    title: isHodDone ? 'HOD Approval: Approved' : 'HOD Approval',
-    state: isHodDone ? 'done' : status === 'REQUESTED' ? 'current' : 'pending',
-    timestamp: isHodDone
-      ? formatTimelineDate(indent.hodApprovedAt || indent.approvedAt)
-      : null,
-    who: hodName,
-    subtext: isHodDone
-      ? 'Approved by Department Head'
-      : 'Awaiting Department Head review'
-  });
+  if (isHodNeutralStep) {
+    steps.push({
+      key: 'hod',
+      title: 'HOD approval',
+      state: 'neutral',
+      timestamp: null,
+      who: '-',
+      subtext: null
+    });
+  } else {
+    const requestedSubtext =
+      stage === 'AWAITING_AO_DIRECT' ? 'Awaiting Admin Office' : 'Awaiting Department Head';
 
-  // 3. Admin Office Approval Step
+    steps.push({
+      key: 'hod',
+      title: isHodDone ? 'HOD approval: Approved' : 'HOD approval',
+      state: isHodDone ? 'done' : status === 'REQUESTED' ? 'current' : 'pending',
+      timestamp: isHodDone
+        ? formatTimelineDate(indent.hodApprovedAt || indent.approvedAt)
+        : null,
+      who: isHodDone
+        ? hodName
+        : status === 'REQUESTED'
+          ? requestedSubtext
+          : 'Department Head',
+      subtext: isHodDone ? 'Approved by Department Head' : null
+    });
+  }
+
+  // 3. Admin Office (Approver) Step
   const aoPerson =
     indent.aoApprovedBy ||
     ((status === 'APPROVED' || status === 'ISSUED') ? indent.approvedBy : null);
-  const aoName = formatPersonName(aoPerson, 'Admin Office');
+  const aoName = formatPersonName(aoPerson, 'Admin Office (Approver)');
 
   if (isRejectedAtAo) {
     const rejectorName = formatPersonName(
       indent.rejectedBy || indent.aoApprovedBy,
-      'Admin Office'
+      'Admin Office (Approver)'
     );
     const reason = extractRejectionReason(indent, 'Declined by Admin Office');
     steps.push({
       key: 'ao',
-      title: 'Admin Office Approval: Rejected',
+      title: 'Admin Office (Approver): Rejected',
       state: 'rejected',
       timestamp: formatTimelineDate(indent.rejectedAt || indent.updatedAt),
       who: rejectorName,
@@ -168,17 +177,21 @@ function buildTimelineSteps(indent) {
 
   steps.push({
     key: 'ao',
-    title: isAoDone ? 'Admin Office Approval: Approved' : 'Admin Office Approval',
+    title: isAoDone ? 'Admin Office (Approver): Approved' : 'Admin Office (Approver)',
     state: isAoDone ? 'done' : status === 'HOD_APPROVED' ? 'current' : 'pending',
     timestamp: isAoDone
       ? formatTimelineDate(indent.aoApprovedAt || indent.approvedAt)
       : null,
-    who: aoName,
+    who: isAoDone
+      ? aoName
+      : status === 'HOD_APPROVED'
+        ? 'Awaiting Admin Office'
+        : 'Admin Office (Approver)',
     subtext: isAoDone
-      ? 'Approved by Admin Office for store issue'
+      ? 'Approved for store issue'
       : status === 'HOD_APPROVED'
         ? 'Awaiting Admin Office authorization'
-        : 'Pending HOD approval'
+        : null
   });
 
   // 4. Issued by Store Step
@@ -192,9 +205,9 @@ function buildTimelineSteps(indent) {
       key: 'issued',
       title: isIssued
         ? hasPartial
-          ? 'Issued by Store (Partial)'
-          : 'Issued by Store'
-        : 'Issued by Store',
+          ? 'Issued by store (Partial)'
+          : 'Issued by store'
+        : 'Issued by store',
       state: isIssued ? 'done' : status === 'APPROVED' ? 'current' : 'pending',
       timestamp: isIssued ? formatTimelineDate(indent.issuedAt || indent.updatedAt) : null,
       who: isIssued
@@ -208,7 +221,7 @@ function buildTimelineSteps(indent) {
           : 'All requested items issued by store'
         : status === 'APPROVED'
           ? 'Approved and queued for issue at the store'
-          : 'Pending approvals before store dispatch',
+          : null,
       items,
       isIssued,
       hasPartial
@@ -239,6 +252,8 @@ export default function StatusTimeline({ indent }) {
     switch (state) {
       case 'done':
         return styles.dotDone;
+      case 'neutral':
+        return styles.dotNeutral;
       case 'current':
         return styles.dotCurrent;
       case 'rejected':
@@ -254,6 +269,8 @@ export default function StatusTimeline({ indent }) {
     switch (state) {
       case 'done':
         return colors.successLight;
+      case 'neutral':
+        return colors.textSecondary;
       case 'current':
         return colors.primaryLight;
       case 'rejected':
@@ -269,6 +286,8 @@ export default function StatusTimeline({ indent }) {
     switch (state) {
       case 'done':
         return '✓';
+      case 'neutral':
+        return '—';
       case 'current':
         return '●';
       case 'rejected':
@@ -284,7 +303,7 @@ export default function StatusTimeline({ indent }) {
     <View style={styles.container}>
       {steps.map((step, idx) => {
         const isLast = idx === steps.length - 1;
-        const lineIsDone = step.state === 'done';
+        const lineIsDone = step.state === 'done' || step.state === 'neutral';
 
         return (
           <View key={step.key} style={styles.stepRow}>
@@ -383,6 +402,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.success,
     borderWidth: 1,
     borderColor: colors.successLight
+  },
+  dotNeutral: {
+    backgroundColor: colors.neutralSubtle,
+    borderWidth: 1,
+    borderColor: colors.neutral
   },
   dotCurrent: {
     backgroundColor: colors.info,

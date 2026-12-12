@@ -4,6 +4,8 @@ import {
   Text,
   StyleSheet,
   FlatList,
+  SectionList,
+  ScrollView,
   TouchableOpacity,
   Alert,
   ActivityIndicator,
@@ -11,12 +13,14 @@ import {
   TextInput,
   RefreshControl
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useFocusEffect } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
+import { ALL_UNITS, formatPersonWithBranch } from '../../src/constants/departments';
 import StatusTimeline from '../../src/components/StatusTimeline';
 import StatusBadge from '../../src/components/StatusBadge';
+import DepartmentBadge from '../../src/components/DepartmentBadge';
 import Card from '../../src/components/Card';
 import ScreenHeader from '../../src/components/ScreenHeader';
 import EmptyState from '../../src/components/EmptyState';
@@ -27,10 +31,19 @@ import { colors, radii, spacing, typography, layout } from '../../src/theme';
 import { triggerHaptic } from '../../src/utils/haptics';
 import { useNotifications } from '../../src/context/NotificationContext';
 
+const MAX_REJECT_REASON = 500;
+
+const AO_SECTIONS = [
+  { key: 'AWAITING_AO', title: 'Ready for approval' },
+  { key: 'AWAITING_AO_DIRECT', title: 'Direct approval' },
+  { key: 'AWAITING_HOD_UNAVAILABLE', title: 'Department head unavailable' }
+];
+
 export default function ApprovalsScreen() {
   const params = useLocalSearchParams();
   const { refreshUnreadCount } = useNotifications();
   const [activeTab, setActiveTab] = useState('pending'); // 'pending' | 'decided'
+  const [selectedDept, setSelectedDept] = useState('All');
   const [pendingIndents, setPendingIndents] = useState([]);
   const [decidedIndents, setDecidedIndents] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -82,10 +95,7 @@ export default function ApprovalsScreen() {
               (i.status === 'REJECTED' && String(i.rejectedStage || '').toUpperCase() === 'AO')
           );
         } catch (err) {
-          // If AO does not have permission or route not updated yet, fail silently with empty decided history
-          if (err.response?.status !== 403 && err.response?.status !== 404) {
-            // Keep pending list visible without crashing
-          }
+          // If AO is not permitted on /indents or 404, keep decided empty cleanly
         }
 
         setPendingIndents(aoPending);
@@ -136,6 +146,12 @@ export default function ApprovalsScreen() {
     fetchApprovals();
   }, [fetchApprovals]);
 
+  useFocusEffect(
+    useCallback(() => {
+      fetchApprovals();
+    }, [fetchApprovals])
+  );
+
   useEffect(() => {
     if (!params?.indentId) return;
     const targetId = String(params.indentId);
@@ -163,17 +179,48 @@ export default function ApprovalsScreen() {
   };
 
   const role = (user?.role || '').toLowerCase();
+  const isApproverRole = role === 'hod' || role === 'ao' || role === 'admin';
 
-  const resolveApproveEndpoint = (indent) => {
-    if (role === 'ao' || indent.status === 'HOD_APPROVED') {
+  const getApproveEndpoint = (indent) => {
+    if (role === 'ao') {
+      return `/indents/${indent._id}/ao-approve`;
+    }
+    if (role === 'admin' && indent.status === 'HOD_APPROVED') {
       return `/indents/${indent._id}/ao-approve`;
     }
     return `/indents/${indent._id}/hod-approve`;
   };
 
+  const getRejectEndpoint = (indent) => {
+    if (role === 'ao') {
+      return `/indents/${indent._id}/ao-reject`;
+    }
+    if (role === 'admin' && indent.status === 'HOD_APPROVED') {
+      return `/indents/${indent._id}/ao-reject`;
+    }
+    return `/indents/${indent._id}/hod-reject`;
+  };
+
+  const handleActionError = async (err, fallbackTitle) => {
+    const status = err.response?.status;
+    const backendMsg = err.response?.data?.message;
+    if (status === 400 || status === 403 || status === 409) {
+      Alert.alert(fallbackTitle, backendMsg || 'This action is no longer valid.', [
+        { text: 'OK', onPress: () => fetchApprovals() }
+      ]);
+      await fetchApprovals();
+      return;
+    }
+    if (status === 404) {
+      Alert.alert(fallbackTitle, 'This approval route is not enabled on the server yet (404).');
+      return;
+    }
+    Alert.alert(fallbackTitle, backendMsg || err.message || 'Request failed.');
+  };
+
   const handleApprove = (indent) => {
     triggerHaptic('selection');
-    const isAoStage = role === 'ao' || indent.status === 'HOD_APPROVED';
+    const isAoStage = role === 'ao' || (role === 'admin' && indent.status === 'HOD_APPROVED');
     const stageLabel = isAoStage ? 'Admin Office Approval' : 'HOD Approval';
     const nextStageMsg = isAoStage
       ? 'This will mark the indent APPROVED and send it to the Storekeeper Issue Queue.'
@@ -190,7 +237,7 @@ export default function ApprovalsScreen() {
           onPress: async () => {
             setActionLoading(true);
             try {
-              const endpoint = resolveApproveEndpoint(indent);
+              const endpoint = getApproveEndpoint(indent);
               const res = await client.patch(endpoint);
               if (res.data?.data || res.status === 200) {
                 triggerHaptic('selection');
@@ -199,11 +246,7 @@ export default function ApprovalsScreen() {
                 refreshUnreadCount({ showBannerOnIncrease: false });
               }
             } catch (err) {
-              const msg =
-                err.response?.status === 404
-                  ? 'This approval route is not enabled on the server yet (404).'
-                  : err.response?.data?.message || err.message;
-              Alert.alert('Approval Failed', msg);
+              await handleActionError(err, 'Approval Failed');
             } finally {
               setActionLoading(false);
             }
@@ -228,8 +271,11 @@ export default function ApprovalsScreen() {
       setRejectError('Please enter a reason for rejection.');
       return;
     }
+    if (trimmedReason.length > MAX_REJECT_REASON) {
+      setRejectError(`Reason must be ${MAX_REJECT_REASON} characters or fewer.`);
+      return;
+    }
 
-    const stage = role === 'ao' || selectedIndent.status === 'HOD_APPROVED' ? 'AO' : 'HOD';
     Alert.alert(
       'Confirm Rejection',
       `Are you sure you want to reject indent ${selectedIndent.indentNo}?\n\nReason: ${trimmedReason}`,
@@ -241,11 +287,8 @@ export default function ApprovalsScreen() {
           onPress: async () => {
             setActionLoading(true);
             try {
-              const res = await client.patch(`/indents/${selectedIndent._id}/reject`, {
-                reason: trimmedReason,
-                remarks: trimmedReason,
-                stage
-              });
+              const endpoint = getRejectEndpoint(selectedIndent);
+              const res = await client.patch(endpoint, { reason: trimmedReason });
               if (res.data?.data || res.status === 200) {
                 triggerHaptic('selection');
                 setRejectModalVisible(false);
@@ -255,7 +298,9 @@ export default function ApprovalsScreen() {
                 refreshUnreadCount({ showBannerOnIncrease: false });
               }
             } catch (err) {
-              Alert.alert('Rejection Failed', err.response?.data?.message || err.message);
+              setRejectModalVisible(false);
+              setSelectedIndent(null);
+              await handleActionError(err, 'Rejection Failed');
             } finally {
               setActionLoading(false);
             }
@@ -265,7 +310,36 @@ export default function ApprovalsScreen() {
     );
   };
 
-  const currentList = activeTab === 'pending' ? pendingIndents : decidedIndents;
+  const applyDeptFilter = (list) => {
+    if ((role !== 'ao' && role !== 'admin') || selectedDept === 'All') {
+      return list;
+    }
+    return list.filter(
+      (i) => (i.department || i.requester?.department || '').toLowerCase() === selectedDept.toLowerCase()
+    );
+  };
+
+  const filteredPending = applyDeptFilter(pendingIndents);
+  const filteredDecided = applyDeptFilter(decidedIndents);
+
+  // Build AO sections
+  const aoSections = AO_SECTIONS.map((sec) => ({
+    title: sec.title,
+    key: sec.key,
+    data: filteredPending.filter((item) => {
+      const st = String(item.stage || 'AWAITING_AO').toUpperCase();
+      return st === sec.key;
+    })
+  })).filter((sec) => sec.data.length > 0);
+
+  // Include any uncategorized AO pending items if backend returns an unexpected stage
+  const knownStageKeys = new Set(AO_SECTIONS.map((s) => s.key));
+  const otherAoItems = filteredPending.filter(
+    (item) => item.stage && !knownStageKeys.has(String(item.stage).toUpperCase())
+  );
+  if (otherAoItems.length > 0) {
+    aoSections.push({ key: 'OTHER', title: 'Other pending', data: otherAoItems });
+  }
 
   if (loading && !refreshing) {
     return (
@@ -296,10 +370,181 @@ export default function ApprovalsScreen() {
 
   const headerSubtitle =
     role === 'ao'
-      ? 'Requisitions approved by HOD awaiting Admin Office sign-off'
+      ? 'Admin Office (Approver) authorization queue'
       : role === 'admin'
         ? 'Review pending HOD and Admin Office approvals'
         : 'Department Head Review & Authorization';
+
+  const renderIndentCard = ({ item }) => {
+    const details = parseIndentDetails(item);
+    const isUrgent = details.urgency?.toLowerCase() === 'urgent';
+    const isExpanded = !!expandedIds[item._id];
+    const deptLabel = item.department || item.requester?.department;
+
+    // App displays backend canApprove and never decides eligibility itself.
+    // Faculty and staff never see approve/reject buttons even on their own requests.
+    const showButtons = isApproverRole && activeTab === 'pending';
+    const canAct =
+      role === 'ao'
+        ? item.canApprove === true
+        : item.canApprove !== undefined
+          ? Boolean(item.canApprove)
+          : true;
+
+    return (
+      <Card
+        style={styles.card}
+        activeBorder={isUrgent ? colors.dangerBorder : null}>
+        <View style={styles.cardHeader}>
+          <View style={{ flex: 1, paddingRight: spacing.sm }}>
+            <Text style={styles.indentNo}>{item.indentNo}</Text>
+            <Text style={styles.requesterInfo}>
+              {formatPersonWithBranch(item.requester, 'Staff Member')} ({item.requester?.staffId || 'ID'})
+            </Text>
+            {deptLabel ? <DepartmentBadge department={deptLabel} style={styles.deptBadge} /> : null}
+          </View>
+
+          <View style={styles.badgeCol}>
+            {details.urgency ? (
+              <View
+                style={[
+                  styles.urgencyBadge,
+                  isUrgent ? styles.urgencyBadgeUrgent : styles.urgencyBadgeNormal
+                ]}>
+                <Text
+                  style={[
+                    styles.urgencyText,
+                    isUrgent ? styles.urgencyTextUrgent : styles.urgencyTextNormal
+                  ]}>
+                  {isUrgent ? '⚠️ URGENT' : details.urgency.toUpperCase()}
+                </Text>
+              </View>
+            ) : null}
+
+            <StatusBadge status={item.status} size="sm" />
+          </View>
+        </View>
+
+        <Text style={styles.timestamp}>
+          Requested:{' '}
+          {new Date(item.createdAt).toLocaleString('en-GB', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit',
+            hour12: true
+          })}
+        </Text>
+
+        {details.neededBy ? (
+          <View style={styles.neededByBanner}>
+            <Text style={styles.neededByLabel}>📅 Needed By:</Text>
+            <Text style={styles.neededByDate}>{details.neededBy}</Text>
+          </View>
+        ) : null}
+
+        {/* Items Section */}
+        <View style={styles.itemsSection}>
+          <Text style={styles.sectionSubtitle}>Requested Items:</Text>
+          {item.items?.map((it, idx) => (
+            <View key={idx} style={styles.itemRow}>
+              <Text style={styles.itemName}>&bull; {it.nameSnapshot}</Text>
+              <Text style={styles.itemQty}>
+                {it.qtyRequested} {it.unit}
+                {it.qtyIssued > 0 && ` (Issued: ${it.qtyIssued})`}
+              </Text>
+            </View>
+          ))}
+        </View>
+
+        {/* Purpose & Notes */}
+        {details.purpose ? (
+          <View style={[styles.detailsBox, isUrgent && styles.purposeBoxUrgent]}>
+            <Text style={styles.detailsLabel}>Purpose / Reason:</Text>
+            <Text style={styles.detailsText}>{details.purpose}</Text>
+          </View>
+        ) : null}
+
+        {details.notes ? (
+          <View style={styles.detailsBox}>
+            <Text style={styles.detailsLabel}>Special Instructions / Notes:</Text>
+            <Text style={styles.detailsText}>{details.notes}</Text>
+          </View>
+        ) : null}
+
+        {details.displayRemarks ? (
+          <View style={styles.detailsBox}>
+            <Text style={styles.detailsLabel}>Remarks / Decision Note:</Text>
+            <Text style={styles.detailsText}>{details.displayRemarks}</Text>
+          </View>
+        ) : null}
+
+        <View style={styles.biometricBadge}>
+          <Text style={styles.biometricText}>
+            🔒 Verified via {item.confirmation?.method || 'biometric'} on{' '}
+            {item.confirmation?.deviceId || 'device'}
+          </Text>
+        </View>
+
+        {/* Action Buttons for Pending Items (No note/comment input on approve) */}
+        {showButtons && (
+          <View style={styles.actionsRow}>
+            <PrimaryButton
+              title="Reject"
+              variant="danger"
+              onPress={() => openRejectModal(item)}
+              disabled={actionLoading || !canAct}
+              style={styles.actionBtnReject}
+            />
+
+            <PrimaryButton
+              title={
+                role === 'ao' || (role === 'admin' && item.status === 'HOD_APPROVED')
+                  ? 'AO Approve'
+                  : 'HOD Approve'
+              }
+              variant="success"
+              onPress={() => handleApprove(item)}
+              disabled={actionLoading || !canAct}
+              style={styles.actionBtnApprove}
+            />
+          </View>
+        )}
+
+        {/* Collapsible Track Request Status Timeline */}
+        <TouchableOpacity
+          style={styles.trackToggleBtn}
+          onPress={() => toggleExpand(item._id)}
+          activeOpacity={0.7}
+          accessibilityLabel="Toggle request timeline">
+          <Text style={styles.trackToggleText}>
+            {isExpanded ? '▴ Hide Request Timeline' : '▾ Track Request Status'}
+          </Text>
+        </TouchableOpacity>
+
+        {isExpanded && (
+          <View style={styles.timelineWrapper}>
+            <StatusTimeline indent={item} />
+          </View>
+        )}
+      </Card>
+    );
+  };
+
+  const renderEmpty = () => (
+    <EmptyState
+      icon={activeTab === 'pending' ? '🎉' : '📂'}
+      title={activeTab === 'pending' ? 'Queue is Clear' : 'No Decided Records'}
+      description={
+        activeTab === 'pending'
+          ? role === 'ao'
+            ? 'No requisitions are awaiting Admin Office review for the selected filter.'
+            : `No pending requisitions awaiting review in ${user?.department || 'your queue'}.`
+          : 'No decided requisitions found yet.'
+      }
+    />
+  );
 
   return (
     <View style={styles.container}>
@@ -309,7 +554,7 @@ export default function ApprovalsScreen() {
         rightElement={
           <View style={styles.pendingBadge}>
             <Text style={styles.pendingBadgeText}>
-              {pendingIndents.length} PENDING
+              {filteredPending.length} PENDING
             </Text>
           </View>
         }
@@ -322,7 +567,7 @@ export default function ApprovalsScreen() {
           onPress={() => setActiveTab('pending')}
           activeOpacity={0.7}>
           <Text style={[styles.tabText, activeTab === 'pending' && styles.tabTextActive]}>
-            Pending ({pendingIndents.length})
+            Pending ({filteredPending.length})
           </Text>
         </TouchableOpacity>
 
@@ -331,10 +576,35 @@ export default function ApprovalsScreen() {
           onPress={() => setActiveTab('decided')}
           activeOpacity={0.7}>
           <Text style={[styles.tabText, activeTab === 'decided' && styles.tabTextActive]}>
-            Decided ({decidedIndents.length})
+            Decided ({filteredDecided.length})
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* Department Filter Chips (AO & Admin) */}
+      {(role === 'ao' || role === 'admin') && (
+        <View style={styles.filterChipsWrap}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.filterChipsRow}>
+            {['All', ...ALL_UNITS].map((unit) => {
+              const active = selectedDept === unit;
+              return (
+                <TouchableOpacity
+                  key={unit}
+                  style={[styles.filterChip, active && styles.filterChipActive]}
+                  onPress={() => setSelectedDept(unit)}
+                  activeOpacity={0.7}>
+                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                    {unit}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </View>
+      )}
 
       {actionLoading && (
         <View style={styles.loadingBanner}>
@@ -343,184 +613,48 @@ export default function ApprovalsScreen() {
         </View>
       )}
 
-      <FlatList
-        data={currentList}
-        keyExtractor={(item) => item._id}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor={colors.primaryLight}
-          />
-        }
-        contentContainerStyle={styles.listContainer}
-        ListEmptyComponent={
-          <EmptyState
-            icon={activeTab === 'pending' ? '🎉' : '📂'}
-            title={activeTab === 'pending' ? 'Queue is Clear' : 'No Decided Records'}
-            description={
-              activeTab === 'pending'
-                ? role === 'ao'
-                  ? 'No HOD-approved requisitions are waiting for Admin Office review.'
-                  : `No pending requisitions awaiting review in ${user?.department || 'your queue'}.`
-                : 'No decided requisitions found yet.'
-            }
-          />
-        }
-        renderItem={({ item }) => {
-          const details = parseIndentDetails(item);
-          const isUrgent = details.urgency?.toLowerCase() === 'urgent';
-          const isExpanded = !!expandedIds[item._id];
-          const isPendingAction =
-            role === 'ao'
-              ? item.status === 'HOD_APPROVED'
-              : role === 'admin'
-                ? item.status === 'REQUESTED' || item.status === 'HOD_APPROVED'
-                : item.status === 'REQUESTED';
-
-          return (
-            <Card
-              style={styles.card}
-              activeBorder={isUrgent ? colors.dangerBorder : null}>
-              <View style={styles.cardHeader}>
-                <View style={{ flex: 1, paddingRight: spacing.sm }}>
-                  <Text style={styles.indentNo}>{item.indentNo}</Text>
-                  <Text style={styles.requesterInfo}>
-                    {item.requester?.name || 'Staff Member'} ({item.requester?.staffId || 'ID'})
-                    {item.department ? ` • ${item.department}` : ''}
-                  </Text>
-                </View>
-
-                <View style={styles.badgeCol}>
-                  {details.urgency ? (
-                    <View
-                      style={[
-                        styles.urgencyBadge,
-                        isUrgent ? styles.urgencyBadgeUrgent : styles.urgencyBadgeNormal
-                      ]}>
-                      <Text
-                        style={[
-                          styles.urgencyText,
-                          isUrgent ? styles.urgencyTextUrgent : styles.urgencyTextNormal
-                        ]}>
-                        {isUrgent ? '⚠️ URGENT' : details.urgency.toUpperCase()}
-                      </Text>
-                    </View>
-                  ) : null}
-
-                  <StatusBadge status={item.status} size="sm" />
-                </View>
+      {role === 'ao' && activeTab === 'pending' ? (
+        <SectionList
+          sections={aoSections}
+          keyExtractor={(item) => item._id}
+          stickySectionHeadersEnabled={false}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              tintColor={colors.primaryLight}
+            />
+          }
+          contentContainerStyle={styles.listContainer}
+          ListEmptyComponent={renderEmpty}
+          renderSectionHeader={({ section }) => (
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionHeaderText}>{section.title}</Text>
+              <View style={styles.sectionCountBadge}>
+                <Text style={styles.sectionCountText}>{section.data.length}</Text>
               </View>
+            </View>
+          )}
+          renderItem={renderIndentCard}
+        />
+      ) : (
+        <FlatList
+          data={activeTab === 'pending' ? filteredPending : filteredDecided}
+          keyExtractor={(item) => item._id}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              tintColor={colors.primaryLight}
+            />
+          }
+          contentContainerStyle={styles.listContainer}
+          ListEmptyComponent={renderEmpty}
+          renderItem={renderIndentCard}
+        />
+      )}
 
-              <Text style={styles.timestamp}>
-                Requested:{' '}
-                {new Date(item.createdAt).toLocaleString('en-GB', {
-                  day: 'numeric',
-                  month: 'short',
-                  year: 'numeric',
-                  hour: 'numeric',
-                  minute: '2-digit',
-                  hour12: true
-                })}
-              </Text>
-
-              {details.neededBy ? (
-                <View style={styles.neededByBanner}>
-                  <Text style={styles.neededByLabel}>📅 Needed By:</Text>
-                  <Text style={styles.neededByDate}>{details.neededBy}</Text>
-                </View>
-              ) : null}
-
-              {/* Items Section */}
-              <View style={styles.itemsSection}>
-                <Text style={styles.sectionSubtitle}>Requested Items:</Text>
-                {item.items?.map((it, idx) => (
-                  <View key={idx} style={styles.itemRow}>
-                    <Text style={styles.itemName}>&bull; {it.nameSnapshot}</Text>
-                    <Text style={styles.itemQty}>
-                      {it.qtyRequested} {it.unit}
-                      {it.qtyIssued > 0 && ` (Issued: ${it.qtyIssued})`}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-
-              {/* Purpose & Notes */}
-              {details.purpose ? (
-                <View style={[styles.detailsBox, isUrgent && styles.purposeBoxUrgent]}>
-                  <Text style={styles.detailsLabel}>Purpose / Reason:</Text>
-                  <Text style={styles.detailsText}>{details.purpose}</Text>
-                </View>
-              ) : null}
-
-              {details.notes ? (
-                <View style={styles.detailsBox}>
-                  <Text style={styles.detailsLabel}>Special Instructions / Notes:</Text>
-                  <Text style={styles.detailsText}>{details.notes}</Text>
-                </View>
-              ) : null}
-
-              {details.displayRemarks ? (
-                <View style={styles.detailsBox}>
-                  <Text style={styles.detailsLabel}>Remarks / Decision Note:</Text>
-                  <Text style={styles.detailsText}>{details.displayRemarks}</Text>
-                </View>
-              ) : null}
-
-              <View style={styles.biometricBadge}>
-                <Text style={styles.biometricText}>
-                  🔒 Verified via {item.confirmation?.method || 'biometric'} on{' '}
-                  {item.confirmation?.deviceId || 'device'}
-                </Text>
-              </View>
-
-              {/* Action Buttons for Pending Items */}
-              {activeTab === 'pending' && isPendingAction && (
-                <View style={styles.actionsRow}>
-                  <PrimaryButton
-                    title="Reject"
-                    variant="danger"
-                    onPress={() => openRejectModal(item)}
-                    disabled={actionLoading}
-                    style={styles.actionBtnReject}
-                  />
-
-                  <PrimaryButton
-                    title={
-                      role === 'ao' || item.status === 'HOD_APPROVED'
-                        ? 'AO Approve'
-                        : 'HOD Approve'
-                    }
-                    variant="success"
-                    onPress={() => handleApprove(item)}
-                    disabled={actionLoading}
-                    style={styles.actionBtnApprove}
-                  />
-                </View>
-              )}
-
-              {/* Collapsible Track Request Status Timeline */}
-              <TouchableOpacity
-                style={styles.trackToggleBtn}
-                onPress={() => toggleExpand(item._id)}
-                activeOpacity={0.7}
-                accessibilityLabel="Toggle request timeline">
-                <Text style={styles.trackToggleText}>
-                  {isExpanded ? '▴ Hide Request Timeline' : '▾ Track Request Status'}
-                </Text>
-              </TouchableOpacity>
-
-              {isExpanded && (
-                <View style={styles.timelineWrapper}>
-                  <StatusTimeline indent={item} />
-                </View>
-              )}
-            </Card>
-          );
-        }}
-      />
-
-      {/* Reject Reason Modal */}
+      {/* Reject Reason Modal (Reason required, max 500 chars with counter) */}
       <Modal
         visible={rejectModalVisible}
         transparent
@@ -540,15 +674,27 @@ export default function ApprovalsScreen() {
               value={rejectReason}
               onChangeText={(text) => {
                 setRejectReason(text);
-                if (text.trim()) setRejectError('');
+                if (text.trim() && text.trim().length <= MAX_REJECT_REASON) {
+                  setRejectError('');
+                }
               }}
+              maxLength={MAX_REJECT_REASON}
               multiline
               numberOfLines={3}
             />
 
-            {rejectError ? (
-              <Text style={styles.rejectErrorText}>⚠️ {rejectError}</Text>
-            ) : null}
+            <View style={styles.counterRow}>
+              <Text style={styles.rejectErrorText}>
+                {rejectError ? `⚠️ ${rejectError}` : ''}
+              </Text>
+              <Text
+                style={[
+                  styles.charCounter,
+                  rejectReason.length >= MAX_REJECT_REASON && styles.charCounterMax
+                ]}>
+                {rejectReason.length}/{MAX_REJECT_REASON}
+              </Text>
+            </View>
 
             <View style={styles.modalActions}>
               <PrimaryButton
@@ -601,7 +747,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.backgroundElevated,
     borderRadius: radii.md,
     padding: 3,
-    marginBottom: spacing.md,
+    marginBottom: spacing.sm,
     borderWidth: 1,
     borderColor: colors.border
   },
@@ -622,6 +768,64 @@ const styles = StyleSheet.create({
   },
   tabTextActive: {
     color: '#ffffff',
+    fontWeight: '700'
+  },
+  filterChipsWrap: {
+    marginBottom: spacing.sm
+  },
+  filterChipsRow: {
+    gap: spacing.xs,
+    paddingVertical: spacing.xxs
+  },
+  filterChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 1,
+    borderRadius: radii.full,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+    minHeight: 32,
+    justifyContent: 'center'
+  },
+  filterChipActive: {
+    backgroundColor: colors.primarySubtle,
+    borderColor: colors.borderFocus
+  },
+  filterChipText: {
+    color: colors.textMuted,
+    fontSize: typography.xs,
+    fontWeight: '600'
+  },
+  filterChipTextActive: {
+    color: colors.primaryLight,
+    fontWeight: '700'
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: spacing.sm,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.xs
+  },
+  sectionHeaderText: {
+    color: colors.textSecondary,
+    fontSize: typography.sm,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4
+  },
+  sectionCountBadge: {
+    backgroundColor: colors.cardHover,
+    borderRadius: radii.full,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderWidth: 1,
+    borderColor: colors.border
+  },
+  sectionCountText: {
+    color: colors.primaryLight,
+    fontSize: typography.xs,
     fontWeight: '700'
   },
   loadingBanner: {
@@ -658,6 +862,9 @@ const styles = StyleSheet.create({
     fontSize: typography.sm,
     marginTop: 2,
     fontWeight: '500'
+  },
+  deptBadge: {
+    marginTop: spacing.xs
   },
   badgeCol: {
     alignItems: 'flex-end',
@@ -838,16 +1045,31 @@ const styles = StyleSheet.create({
     textAlignVertical: 'top',
     fontSize: typography.sm,
     minHeight: 80,
-    marginBottom: spacing.sm
+    marginBottom: spacing.xs
   },
   modalInputError: {
     borderColor: colors.danger
   },
+  counterRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: spacing.md
+  },
   rejectErrorText: {
+    flex: 1,
     color: colors.dangerLight,
     fontSize: typography.xs,
+    fontWeight: '600'
+  },
+  charCounter: {
+    color: colors.textDim,
+    fontSize: typography.xs,
     fontWeight: '600',
-    marginBottom: spacing.md
+    marginLeft: spacing.sm
+  },
+  charCounterMax: {
+    color: colors.warningLight
   },
   modalActions: {
     flexDirection: 'row',
