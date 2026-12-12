@@ -44,17 +44,24 @@ export default function LoginScreen() {
 
       if (res.data?.data?.token) {
         const user = res.data.data.user;
-        if (user?.role === 'storekeeper') {
+        const allowedRoles = ['staff', 'faculty', 'hod', 'ao', 'storekeeper', 'admin'];
+        const normalizedRole = user?.role ? user.role.toLowerCase() : '';
+        if (!allowedRoles.includes(normalizedRole)) {
           Alert.alert(
             'Access Restricted',
-            'Storekeepers must use the web dashboard. Please access the stationery store portal on your counter computer.'
+            'Your account role is not authorized to access the mobile portal.'
           );
           return;
         }
 
         await saveSecureToken('authToken', res.data.data.token);
         await saveSecureToken('userProfile', JSON.stringify(user));
-        router.replace('/(tabs)');
+
+        if (user?.mustChangePassword) {
+          router.replace('/change-password');
+        } else {
+          router.replace('/(tabs)');
+        }
       } else {
         setErrorMessage('Invalid credentials. Please verify your Staff ID and password.');
       }
@@ -81,7 +88,7 @@ export default function LoginScreen() {
             <Text style={styles.brandIcon}>📦</Text>
           </View>
           <Text style={styles.title}>Stationery Indent</Text>
-          <Text style={styles.subtitle}>Faculty & Staff Requisition Portal</Text>
+          <Text style={styles.subtitle}>College Requisition & Store Portal</Text>
 
           {errorMessage ? (
             <View style={styles.errorBanner}>

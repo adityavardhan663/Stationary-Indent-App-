@@ -47,8 +47,10 @@ function formatPersonName(person, fallbackRole = 'Staff') {
 /**
  * Extracts rejection reason if present from indent record or parsed remarks.
  */
-function extractRejectionReason(indent) {
-  if (indent.rejectionReason) return indent.rejectionReason;
+function extractRejectionReason(indent, fallback = 'Declined during review') {
+  if (indent.rejectionReason && typeof indent.rejectionReason === 'string') {
+    return indent.rejectionReason.trim();
+  }
   const parsed = parseIndentDetails(indent);
   if (parsed.displayRemarks) return parsed.displayRemarks;
   if (indent.remarks && typeof indent.remarks === 'string') {
@@ -56,94 +58,171 @@ function extractRejectionReason(indent) {
       return indent.remarks;
     }
   }
-  return 'Declined by Department Head';
+  return fallback;
 }
 
 /**
- * Generates the step states based on indent status and dates:
- * - REQUESTED: HOD decision is current, Issued is pending.
- * - APPROVED: HOD decision is done, Issued is current.
- * - REJECTED: HOD decision is rejected (red), ends after HOD step.
- * - ISSUED: All steps done.
- * - CANCELLED: Final step shows as Cancelled in red.
+ * Generates the 4-step workflow states based on indent status and fields:
+ * Requested -> HOD approval -> Admin Office approval -> Issued by store
+ * - REQUESTED: HOD is current
+ * - HOD_APPROVED: HOD done, Admin Office is current
+ * - APPROVED: HOD & AO done, Issued is current ("Waiting for the store")
+ * - ISSUED: all 4 steps done
+ * - REJECTED: red at rejectedStage ('HOD' or 'AO') with the reason
+ * - CANCELLED: final step shows Cancelled in red
  */
 function buildTimelineSteps(indent) {
   const steps = [];
-  const status = indent.status?.toUpperCase() || 'REQUESTED';
+  const status = (indent.status || 'REQUESTED').toUpperCase();
   const requesterName = formatPersonName(indent.requester, 'Requester');
-  const confirmMethod = indent.confirmation?.method === 'pin' ? 'PIN / Passcode' : 'Biometric Fingerprint';
+  const confirmMethod =
+    indent.confirmation?.method === 'pin' ? 'PIN / Passcode' : 'Biometric Fingerprint';
 
   // 1. Requested Step (Always completed)
   steps.push({
     key: 'requested',
-    title: 'Requisition Submitted',
+    title: 'Requested',
     state: 'done',
     timestamp: formatTimelineDate(indent.confirmation?.at || indent.createdAt),
-    who: `Submitted by ${requesterName}`,
+    who: requesterName,
     subtext: `Digitally signed via ${confirmMethod}`
   });
 
-  // 2. HOD Decision Step
-  if (status === 'REJECTED') {
-    const approverName = formatPersonName(indent.approvedBy, 'Department Head');
-    const reason = extractRejectionReason(indent);
+  const rejectedStage = indent.rejectedStage
+    ? String(indent.rejectedStage).toUpperCase()
+    : indent.hodApprovedAt || indent.hodApprovedBy
+      ? 'AO'
+      : 'HOD';
+
+  const isRejectedAtHod = status === 'REJECTED' && rejectedStage === 'HOD';
+  const isRejectedAtAo = status === 'REJECTED' && rejectedStage === 'AO';
+
+  // 2. HOD Approval Step
+  const hodPerson = indent.hodApprovedBy || (status === 'HOD_APPROVED' ? indent.approvedBy : null);
+  const hodName = formatPersonName(hodPerson, 'Department Head');
+
+  if (isRejectedAtHod) {
+    const rejectorName = formatPersonName(
+      indent.rejectedBy || indent.hodApprovedBy || indent.approvedBy,
+      'Department Head'
+    );
+    const reason = extractRejectionReason(indent, 'Declined by Department Head');
     steps.push({
       key: 'hod',
-      title: 'HOD Decision: Rejected',
+      title: 'HOD Approval: Rejected',
       state: 'rejected',
-      timestamp: formatTimelineDate(indent.updatedAt || indent.approvedAt),
-      who: `Decision by ${approverName}`,
-      subtext: `Reason: ${reason}`,
+      timestamp: formatTimelineDate(indent.rejectedAt || indent.updatedAt || indent.approvedAt),
+      who: rejectorName,
+      subtext: 'Rejected at HOD review',
       isRejection: true,
       reason
     });
     return steps;
   }
 
-  const isHodApproved = status === 'APPROVED' || status === 'ISSUED';
-  const approverName = formatPersonName(indent.approvedBy, 'Department Head');
+  const isHodDone =
+    status === 'HOD_APPROVED' ||
+    status === 'APPROVED' ||
+    status === 'ISSUED' ||
+    isRejectedAtAo;
 
   steps.push({
     key: 'hod',
-    title: isHodApproved ? 'HOD Decision: Approved' : 'HOD Decision: In Review',
-    state: isHodApproved ? 'done' : (status === 'CANCELLED' ? 'pending' : 'current'),
-    timestamp: isHodApproved ? formatTimelineDate(indent.approvedAt || indent.updatedAt) : null,
-    who: isHodApproved ? `Approved by ${approverName}` : 'Department Head review',
-    subtext: isHodApproved ? 'Requisition authorized for store fulfillment' : 'Awaiting HOD verification & quota approval'
+    title: isHodDone ? 'HOD Approval: Approved' : 'HOD Approval',
+    state: isHodDone ? 'done' : status === 'REQUESTED' ? 'current' : 'pending',
+    timestamp: isHodDone
+      ? formatTimelineDate(indent.hodApprovedAt || indent.approvedAt)
+      : null,
+    who: hodName,
+    subtext: isHodDone
+      ? 'Approved by Department Head'
+      : 'Awaiting Department Head review'
   });
 
-  // 3. Issued Step (Store Counter Dispatch)
-  if (status !== 'CANCELLED' || isHodApproved) {
+  // 3. Admin Office Approval Step
+  const aoPerson =
+    indent.aoApprovedBy ||
+    ((status === 'APPROVED' || status === 'ISSUED') ? indent.approvedBy : null);
+  const aoName = formatPersonName(aoPerson, 'Admin Office');
+
+  if (isRejectedAtAo) {
+    const rejectorName = formatPersonName(
+      indent.rejectedBy || indent.aoApprovedBy,
+      'Admin Office'
+    );
+    const reason = extractRejectionReason(indent, 'Declined by Admin Office');
+    steps.push({
+      key: 'ao',
+      title: 'Admin Office Approval: Rejected',
+      state: 'rejected',
+      timestamp: formatTimelineDate(indent.rejectedAt || indent.updatedAt),
+      who: rejectorName,
+      subtext: 'Rejected at Admin Office review',
+      isRejection: true,
+      reason
+    });
+    return steps;
+  }
+
+  const isAoDone = status === 'APPROVED' || status === 'ISSUED';
+
+  steps.push({
+    key: 'ao',
+    title: isAoDone ? 'Admin Office Approval: Approved' : 'Admin Office Approval',
+    state: isAoDone ? 'done' : status === 'HOD_APPROVED' ? 'current' : 'pending',
+    timestamp: isAoDone
+      ? formatTimelineDate(indent.aoApprovedAt || indent.approvedAt)
+      : null,
+    who: aoName,
+    subtext: isAoDone
+      ? 'Approved by Admin Office for store issue'
+      : status === 'HOD_APPROVED'
+        ? 'Awaiting Admin Office authorization'
+        : 'Pending HOD approval'
+  });
+
+  // 4. Issued by Store Step
+  if (status !== 'CANCELLED' || isAoDone) {
     const isIssued = status === 'ISSUED';
     const issuerName = formatPersonName(indent.issuedBy, 'Storekeeper');
     const items = indent.items || [];
-    const hasPartial = items.some(it => (it.qtyIssued || 0) < it.qtyRequested);
+    const hasPartial = items.some((it) => (it.qtyIssued || 0) < it.qtyRequested);
 
     steps.push({
       key: 'issued',
       title: isIssued
-        ? (hasPartial ? 'Store Dispatch: Partial Issue' : 'Store Dispatch: Full Issue')
-        : 'Store Counter Issue',
-      state: isIssued ? 'done' : (status === 'APPROVED' ? 'current' : 'pending'),
+        ? hasPartial
+          ? 'Issued by Store (Partial)'
+          : 'Issued by Store'
+        : 'Issued by Store',
+      state: isIssued ? 'done' : status === 'APPROVED' ? 'current' : 'pending',
       timestamp: isIssued ? formatTimelineDate(indent.issuedAt || indent.updatedAt) : null,
-      who: isIssued ? `Issued by ${issuerName}` : 'Central Stationery Stores',
+      who: isIssued
+        ? issuerName
+        : status === 'APPROVED'
+          ? 'Waiting for the store'
+          : 'Storekeeper',
       subtext: isIssued
-        ? (hasPartial ? 'Partially fulfilled due to available store inventory' : 'Items collected at store counter')
-        : (status === 'APPROVED' ? 'Ready for collection at store counter' : 'Pending HOD approval before dispatch'),
+        ? hasPartial
+          ? 'Partially issued due to available store stock'
+          : 'All requested items issued by store'
+        : status === 'APPROVED'
+          ? 'Approved and queued for issue at the store'
+          : 'Pending approvals before store dispatch',
       items,
       isIssued,
       hasPartial
     });
   }
 
-  // 4. Cancelled Step (if status is CANCELLED)
+  // Optional 5. Cancelled Step
   if (status === 'CANCELLED') {
     steps.push({
       key: 'cancelled',
       title: 'Requisition Cancelled',
       state: 'cancelled',
       timestamp: formatTimelineDate(indent.updatedAt),
-      who: `Cancelled by ${requesterName}`,
+      who: requesterName,
       subtext: 'Requisition was withdrawn and closed'
     });
   }

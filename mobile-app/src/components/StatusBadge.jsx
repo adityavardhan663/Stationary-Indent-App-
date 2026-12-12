@@ -7,12 +7,20 @@ export default function StatusBadge({ status, size = 'md', style }) {
 
   const getTheme = () => {
     switch (normStatus) {
+      case 'HOD_APPROVED':
+        return {
+          bg: colors.primarySubtle,
+          border: colors.primary,
+          text: colors.primaryLight,
+          label: 'HOD approved',
+          icon: '✓'
+        };
       case 'APPROVED':
         return {
           bg: colors.infoSubtle,
           border: colors.infoBorder,
           text: colors.infoLight,
-          label: 'APPROVED',
+          label: 'Approved - awaiting issue',
           icon: '✓'
         };
       case 'ISSUED':

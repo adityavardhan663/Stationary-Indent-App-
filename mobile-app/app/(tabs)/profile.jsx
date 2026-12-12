@@ -7,6 +7,26 @@ import { colors, radii, spacing, typography } from '../../src/theme';
 import Card from '../../src/components/Card';
 import PrimaryButton from '../../src/components/PrimaryButton';
 
+function formatRoleLabel(role) {
+  const r = (role || '').toLowerCase();
+  switch (r) {
+    case 'ao':
+      return 'ADMIN OFFICE (AO)';
+    case 'hod':
+      return 'HOD (HEAD OF DEPARTMENT)';
+    case 'storekeeper':
+      return 'STOREKEEPER';
+    case 'admin':
+      return 'ADMINISTRATOR';
+    case 'staff':
+      return 'STAFF';
+    case 'faculty':
+      return 'FACULTY';
+    default:
+      return role ? role.toUpperCase() : 'MEMBER';
+  }
+}
+
 export default function ProfileScreen() {
   const router = useRouter();
   const [user, setUser] = useState(null);
@@ -44,7 +64,7 @@ export default function ProfileScreen() {
     );
   };
 
-  const roleName = user?.role ? user.role.toUpperCase() : 'FACULTY';
+  const roleName = formatRoleLabel(user?.role);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.contentContainer}>
@@ -98,10 +118,18 @@ export default function ProfileScreen() {
       <Card style={styles.infoCard}>
         <Text style={styles.appTitle}>Stationery Indent Portal</Text>
         <Text style={styles.appSubtitle}>
-          College Paperless Requisition & Central Store Management System
+          College Paperless Requisition &amp; Central Store Management System
         </Text>
         <Text style={styles.appVersion}>Version 2.4.0 &bull; Secure Institutional Build</Text>
       </Card>
+
+      {/* Account Security: Change Password */}
+      <PrimaryButton
+        title="🔐 Change Password"
+        variant="secondary"
+        onPress={() => router.push('/change-password')}
+        style={styles.changePwBtn}
+      />
 
       {/* Log Out Action */}
       <PrimaryButton
@@ -252,6 +280,9 @@ const styles = StyleSheet.create({
     color: colors.textDim,
     fontSize: typography.xs - 1,
     marginTop: spacing.xs
+  },
+  changePwBtn: {
+    marginBottom: spacing.md
   },
   logoutBtn: {
     marginBottom: spacing.xl

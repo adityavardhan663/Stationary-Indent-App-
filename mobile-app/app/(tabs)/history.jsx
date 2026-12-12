@@ -7,7 +7,7 @@ import {
   TouchableOpacity,
   RefreshControl
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
@@ -21,11 +21,18 @@ import { colors, radii, spacing, typography, layout } from '../../src/theme';
 
 export default function HistoryScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams();
   const [indents, setIndents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [expandedIds, setExpandedIds] = useState({});
+
+  useEffect(() => {
+    if (params?.indentId) {
+      setExpandedIds((prev) => ({ ...prev, [String(params.indentId)]: true }));
+    }
+  }, [params?.indentId]);
 
   const fetchHistory = async () => {
     const token = await getSecureToken('authToken');

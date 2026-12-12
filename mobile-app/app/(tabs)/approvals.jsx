@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   TextInput,
   RefreshControl
 } from 'react-native';
+import { useLocalSearchParams } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
@@ -23,8 +24,12 @@ import LoadingState from '../../src/components/LoadingState';
 import ErrorState from '../../src/components/ErrorState';
 import PrimaryButton from '../../src/components/PrimaryButton';
 import { colors, radii, spacing, typography, layout } from '../../src/theme';
+import { triggerHaptic } from '../../src/utils/haptics';
+import { useNotifications } from '../../src/context/NotificationContext';
 
 export default function ApprovalsScreen() {
+  const params = useLocalSearchParams();
+  const { refreshUnreadCount } = useNotifications();
   const [activeTab, setActiveTab] = useState('pending'); // 'pending' | 'decided'
   const [pendingIndents, setPendingIndents] = useState([]);
   const [decidedIndents, setDecidedIndents] = useState([]);
@@ -39,37 +44,115 @@ export default function ApprovalsScreen() {
   const [rejectModalVisible, setRejectModalVisible] = useState(false);
   const [selectedIndent, setSelectedIndent] = useState(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [rejectError, setRejectError] = useState('');
 
-  const fetchDepartmentIndents = async () => {
+  const fetchApprovals = useCallback(async () => {
     const token = await getSecureToken('authToken');
     if (!token) return;
 
     setError(null);
     try {
       const storedUser = await getSecureToken('userProfile');
-      if (storedUser) {
-        setUser(JSON.parse(storedUser));
-      }
+      const parsedUser = storedUser ? JSON.parse(storedUser) : null;
+      if (parsedUser) setUser(parsedUser);
 
-      const res = await client.get('/indents');
-      const all = res.data?.data || [];
-      setPendingIndents(all.filter((i) => i.status === 'REQUESTED'));
-      setDecidedIndents(all.filter((i) => i.status !== 'REQUESTED'));
+      const role = (parsedUser?.role || '').toLowerCase();
+
+      if (role === 'ao') {
+        let aoPending = [];
+        try {
+          const pendingRes = await client.get('/indents/pending-ao');
+          aoPending = pendingRes.data?.data || [];
+        } catch (err) {
+          if (err.response?.status === 404) {
+            aoPending = [];
+          } else {
+            throw err;
+          }
+        }
+
+        let aoDecided = [];
+        try {
+          const allRes = await client.get('/indents');
+          const all = allRes.data?.data || [];
+          aoDecided = all.filter(
+            (i) =>
+              i.status === 'APPROVED' ||
+              i.status === 'ISSUED' ||
+              (i.status === 'REJECTED' && String(i.rejectedStage || '').toUpperCase() === 'AO')
+          );
+        } catch (err) {
+          // If AO does not have permission or route not updated yet, fail silently with empty decided history
+          if (err.response?.status !== 403 && err.response?.status !== 404) {
+            // Keep pending list visible without crashing
+          }
+        }
+
+        setPendingIndents(aoPending);
+        setDecidedIndents(aoDecided);
+      } else if (role === 'admin') {
+        const [allRes, aoPendingRes] = await Promise.all([
+          client.get('/indents'),
+          client.get('/indents/pending-ao').catch((err) => {
+            if (err.response?.status === 404 || err.response?.status === 403) {
+              return { data: { data: [] } };
+            }
+            throw err;
+          })
+        ]);
+
+        const all = allRes.data?.data || [];
+        const aoList = aoPendingRes?.data?.data || [];
+
+        const pendingMap = new Map();
+        all
+          .filter((i) => i.status === 'REQUESTED' || i.status === 'HOD_APPROVED')
+          .forEach((i) => pendingMap.set(i._id, i));
+        aoList.forEach((i) => pendingMap.set(i._id, i));
+
+        setPendingIndents(Array.from(pendingMap.values()));
+        setDecidedIndents(
+          all.filter((i) => i.status !== 'REQUESTED' && i.status !== 'HOD_APPROVED')
+        );
+      } else {
+        // HOD (and default fallback)
+        const res = await client.get('/indents');
+        const all = res.data?.data || [];
+        setPendingIndents(all.filter((i) => i.status === 'REQUESTED'));
+        setDecidedIndents(all.filter((i) => i.status !== 'REQUESTED'));
+      }
     } catch (err) {
-      setError(err.response?.data?.message || 'Could not load department requisitions. Please check connection.');
+      setError(
+        err.response?.data?.message ||
+          'Could not load requisitions awaiting approval. Please check connection.'
+      );
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchDepartmentIndents();
-  }, []);
+    fetchApprovals();
+  }, [fetchApprovals]);
+
+  useEffect(() => {
+    if (!params?.indentId) return;
+    const targetId = String(params.indentId);
+    const inPending = pendingIndents.some((i) => String(i._id) === targetId);
+    const inDecided = decidedIndents.some((i) => String(i._id) === targetId);
+    if (inPending) {
+      setActiveTab('pending');
+      setExpandedIds((prev) => ({ ...prev, [targetId]: true }));
+    } else if (inDecided) {
+      setActiveTab('decided');
+      setExpandedIds((prev) => ({ ...prev, [targetId]: true }));
+    }
+  }, [params?.indentId, pendingIndents, decidedIndents]);
 
   const onRefresh = () => {
     setRefreshing(true);
-    fetchDepartmentIndents();
+    fetchApprovals();
   };
 
   const toggleExpand = (id) => {
@@ -79,10 +162,26 @@ export default function ApprovalsScreen() {
     }));
   };
 
-  const handleApprove = async (indent) => {
+  const role = (user?.role || '').toLowerCase();
+
+  const resolveApproveEndpoint = (indent) => {
+    if (role === 'ao' || indent.status === 'HOD_APPROVED') {
+      return `/indents/${indent._id}/ao-approve`;
+    }
+    return `/indents/${indent._id}/hod-approve`;
+  };
+
+  const handleApprove = (indent) => {
+    triggerHaptic('selection');
+    const isAoStage = role === 'ao' || indent.status === 'HOD_APPROVED';
+    const stageLabel = isAoStage ? 'Admin Office Approval' : 'HOD Approval';
+    const nextStageMsg = isAoStage
+      ? 'This will mark the indent APPROVED and send it to the Storekeeper Issue Queue.'
+      : 'This will mark the indent HOD_APPROVED and forward it to the Admin Office.';
+
     Alert.alert(
-      'Approve Requisition',
-      `Approve indent ${indent.indentNo} submitted by ${indent.requester?.name || 'Faculty'}?`,
+      stageLabel,
+      `Approve indent ${indent.indentNo} submitted by ${indent.requester?.name || 'Staff'}?\n\n${nextStageMsg}`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -91,13 +190,20 @@ export default function ApprovalsScreen() {
           onPress: async () => {
             setActionLoading(true);
             try {
-              const res = await client.patch(`/indents/${indent._id}/approve`);
-              if (res.data?.data) {
+              const endpoint = resolveApproveEndpoint(indent);
+              const res = await client.patch(endpoint);
+              if (res.data?.data || res.status === 200) {
+                triggerHaptic('selection');
                 Alert.alert('Approved', `Indent ${indent.indentNo} has been approved.`);
-                fetchDepartmentIndents();
+                await fetchApprovals();
+                refreshUnreadCount({ showBannerOnIncrease: false });
               }
             } catch (err) {
-              Alert.alert('Approval Failed', err.response?.data?.message || err.message);
+              const msg =
+                err.response?.status === 404
+                  ? 'This approval route is not enabled on the server yet (404).'
+                  : err.response?.data?.message || err.message;
+              Alert.alert('Approval Failed', msg);
             } finally {
               setActionLoading(false);
             }
@@ -108,30 +214,55 @@ export default function ApprovalsScreen() {
   };
 
   const openRejectModal = (indent) => {
+    triggerHaptic('selection');
     setSelectedIndent(indent);
     setRejectReason('');
+    setRejectError('');
     setRejectModalVisible(true);
   };
 
-  const handleConfirmReject = async () => {
+  const handleConfirmReject = () => {
     if (!selectedIndent) return;
-
-    setActionLoading(true);
-    try {
-      const res = await client.patch(`/indents/${selectedIndent._id}/reject`, {
-        remarks: rejectReason.trim() || 'Rejected by Department Head'
-      });
-      if (res.data?.data) {
-        setRejectModalVisible(false);
-        setSelectedIndent(null);
-        Alert.alert('Rejected', `Indent ${selectedIndent.indentNo} has been rejected.`);
-        fetchDepartmentIndents();
-      }
-    } catch (err) {
-      Alert.alert('Rejection Failed', err.response?.data?.message || err.message);
-    } finally {
-      setActionLoading(false);
+    const trimmedReason = rejectReason.trim();
+    if (!trimmedReason) {
+      setRejectError('Please enter a reason for rejection.');
+      return;
     }
+
+    const stage = role === 'ao' || selectedIndent.status === 'HOD_APPROVED' ? 'AO' : 'HOD';
+    Alert.alert(
+      'Confirm Rejection',
+      `Are you sure you want to reject indent ${selectedIndent.indentNo}?\n\nReason: ${trimmedReason}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Reject Indent',
+          style: 'destructive',
+          onPress: async () => {
+            setActionLoading(true);
+            try {
+              const res = await client.patch(`/indents/${selectedIndent._id}/reject`, {
+                reason: trimmedReason,
+                remarks: trimmedReason,
+                stage
+              });
+              if (res.data?.data || res.status === 200) {
+                triggerHaptic('selection');
+                setRejectModalVisible(false);
+                setSelectedIndent(null);
+                Alert.alert('Rejected', `Indent ${selectedIndent.indentNo} has been rejected.`);
+                await fetchApprovals();
+                refreshUnreadCount({ showBannerOnIncrease: false });
+              }
+            } catch (err) {
+              Alert.alert('Rejection Failed', err.response?.data?.message || err.message);
+            } finally {
+              setActionLoading(false);
+            }
+          }
+        }
+      ]
+    );
   };
 
   const currentList = activeTab === 'pending' ? pendingIndents : decidedIndents;
@@ -150,18 +281,31 @@ export default function ApprovalsScreen() {
         <ErrorState
           title="Could Not Load Approvals"
           message={error}
-          onRetry={fetchDepartmentIndents}
+          onRetry={fetchApprovals}
         />
       </View>
     );
   }
 
+  const headerTitle =
+    role === 'ao'
+      ? 'Admin Office Review'
+      : role === 'admin'
+        ? 'All Stage Approvals'
+        : user?.department || 'Department Approvals';
+
+  const headerSubtitle =
+    role === 'ao'
+      ? 'Requisitions approved by HOD awaiting Admin Office sign-off'
+      : role === 'admin'
+        ? 'Review pending HOD and Admin Office approvals'
+        : 'Department Head Review & Authorization';
+
   return (
     <View style={styles.container}>
-      {/* Department Header */}
       <ScreenHeader
-        title={user?.department || 'Department Approvals'}
-        subtitle="Department Head Review & Authorization"
+        title={headerTitle}
+        subtitle={headerSubtitle}
         rightElement={
           <View style={styles.pendingBadge}>
             <Text style={styles.pendingBadgeText}>
@@ -178,7 +322,7 @@ export default function ApprovalsScreen() {
           onPress={() => setActiveTab('pending')}
           activeOpacity={0.7}>
           <Text style={[styles.tabText, activeTab === 'pending' && styles.tabTextActive]}>
-            Pending Approvals ({pendingIndents.length})
+            Pending ({pendingIndents.length})
           </Text>
         </TouchableOpacity>
 
@@ -187,7 +331,7 @@ export default function ApprovalsScreen() {
           onPress={() => setActiveTab('decided')}
           activeOpacity={0.7}>
           <Text style={[styles.tabText, activeTab === 'decided' && styles.tabTextActive]}>
-            Decided History ({decidedIndents.length})
+            Decided ({decidedIndents.length})
           </Text>
         </TouchableOpacity>
       </View>
@@ -216,8 +360,10 @@ export default function ApprovalsScreen() {
             title={activeTab === 'pending' ? 'Queue is Clear' : 'No Decided Records'}
             description={
               activeTab === 'pending'
-                ? `No pending requisitions awaiting your HOD approval in ${user?.department || 'your department'}.`
-                : 'No past approved or rejected requisitions found for your department.'
+                ? role === 'ao'
+                  ? 'No HOD-approved requisitions are waiting for Admin Office review.'
+                  : `No pending requisitions awaiting review in ${user?.department || 'your queue'}.`
+                : 'No decided requisitions found yet.'
             }
           />
         }
@@ -225,21 +371,27 @@ export default function ApprovalsScreen() {
           const details = parseIndentDetails(item);
           const isUrgent = details.urgency?.toLowerCase() === 'urgent';
           const isExpanded = !!expandedIds[item._id];
-          const isPending = item.status === 'REQUESTED';
+          const isPendingAction =
+            role === 'ao'
+              ? item.status === 'HOD_APPROVED'
+              : role === 'admin'
+                ? item.status === 'REQUESTED' || item.status === 'HOD_APPROVED'
+                : item.status === 'REQUESTED';
 
           return (
             <Card
               style={styles.card}
               activeBorder={isUrgent ? colors.dangerBorder : null}>
               <View style={styles.cardHeader}>
-                <View style={{ flex: 1 }}>
+                <View style={{ flex: 1, paddingRight: spacing.sm }}>
                   <Text style={styles.indentNo}>{item.indentNo}</Text>
                   <Text style={styles.requesterInfo}>
                     {item.requester?.name || 'Staff Member'} ({item.requester?.staffId || 'ID'})
+                    {item.department ? ` • ${item.department}` : ''}
                   </Text>
                 </View>
 
-                <View style={styles.badgeRow}>
+                <View style={styles.badgeCol}>
                   {details.urgency ? (
                     <View
                       style={[
@@ -256,12 +408,13 @@ export default function ApprovalsScreen() {
                     </View>
                   ) : null}
 
-                  <StatusBadge status={item.status} />
+                  <StatusBadge status={item.status} size="sm" />
                 </View>
               </View>
 
               <Text style={styles.timestamp}>
-                Requested: {new Date(item.createdAt).toLocaleString('en-GB', {
+                Requested:{' '}
+                {new Date(item.createdAt).toLocaleString('en-GB', {
                   day: 'numeric',
                   month: 'short',
                   year: 'numeric',
@@ -316,12 +469,13 @@ export default function ApprovalsScreen() {
 
               <View style={styles.biometricBadge}>
                 <Text style={styles.biometricText}>
-                  🔒 Verified via {item.confirmation?.method || 'biometric'} on {item.confirmation?.deviceId || 'device'}
+                  🔒 Verified via {item.confirmation?.method || 'biometric'} on{' '}
+                  {item.confirmation?.deviceId || 'device'}
                 </Text>
               </View>
 
               {/* Action Buttons for Pending Items */}
-              {isPending && (
+              {activeTab === 'pending' && isPendingAction && (
                 <View style={styles.actionsRow}>
                   <PrimaryButton
                     title="Reject"
@@ -332,7 +486,11 @@ export default function ApprovalsScreen() {
                   />
 
                   <PrimaryButton
-                    title="Approve Indent"
+                    title={
+                      role === 'ao' || item.status === 'HOD_APPROVED'
+                        ? 'AO Approve'
+                        : 'HOD Approve'
+                    }
                     variant="success"
                     onPress={() => handleApprove(item)}
                     disabled={actionLoading}
@@ -372,29 +530,37 @@ export default function ApprovalsScreen() {
           <Card style={styles.modalCard}>
             <Text style={styles.modalTitle}>Reject Requisition</Text>
             <Text style={styles.modalSubtitle}>
-              Please provide a clear reason for rejecting indent {selectedIndent?.indentNo}:
+              A reason is required to reject indent {selectedIndent?.indentNo}:
             </Text>
 
             <TextInput
-              style={styles.modalInput}
-              placeholder="e.g. Existing department stock available / exceeds semester quota"
+              style={[styles.modalInput, rejectError && styles.modalInputError]}
+              placeholder="e.g. Existing department stock available / exceeds quota"
               placeholderTextColor={colors.textDim}
               value={rejectReason}
-              onChangeText={setRejectReason}
+              onChangeText={(text) => {
+                setRejectReason(text);
+                if (text.trim()) setRejectError('');
+              }}
               multiline
               numberOfLines={3}
             />
+
+            {rejectError ? (
+              <Text style={styles.rejectErrorText}>⚠️ {rejectError}</Text>
+            ) : null}
 
             <View style={styles.modalActions}>
               <PrimaryButton
                 title="Cancel"
                 variant="secondary"
                 onPress={() => setRejectModalVisible(false)}
+                disabled={actionLoading}
                 style={styles.modalBtnCancel}
               />
 
               <PrimaryButton
-                title="Confirm Rejection"
+                title="Reject Indent"
                 variant="danger"
                 onPress={handleConfirmReject}
                 loading={actionLoading}
@@ -493,10 +659,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
     fontWeight: '500'
   },
-  badgeRow: {
-    flexDirection: 'row',
-    gap: spacing.xs,
-    alignItems: 'center'
+  badgeCol: {
+    alignItems: 'flex-end',
+    gap: spacing.xs
   },
   urgencyBadge: {
     paddingHorizontal: spacing.sm - 1,
@@ -673,12 +838,22 @@ const styles = StyleSheet.create({
     textAlignVertical: 'top',
     fontSize: typography.sm,
     minHeight: 80,
-    marginBottom: spacing.lg
+    marginBottom: spacing.sm
+  },
+  modalInputError: {
+    borderColor: colors.danger
+  },
+  rejectErrorText: {
+    color: colors.dangerLight,
+    fontSize: typography.xs,
+    fontWeight: '600',
+    marginBottom: spacing.md
   },
   modalActions: {
     flexDirection: 'row',
     gap: spacing.md,
-    justifyContent: 'flex-end'
+    justifyContent: 'flex-end',
+    marginTop: spacing.xs
   },
   modalBtnCancel: {
     minWidth: 100
