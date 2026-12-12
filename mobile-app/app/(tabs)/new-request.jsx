@@ -17,6 +17,7 @@ import client from '../../src/api/client';
 import { authenticateBiometrics } from '../../src/biometrics/confirm';
 import { getSecureToken } from '../../src/auth/storage';
 import { getInstallationDeviceId } from '../../src/auth/deviceId';
+import { ALL_UNITS } from '../../src/constants/departments';
 import { colors, radii, spacing, typography, layout } from '../../src/theme';
 import Card from '../../src/components/Card';
 import PrimaryButton from '../../src/components/PrimaryButton';
@@ -53,6 +54,8 @@ export default function NewRequestScreen() {
   const [loadingItems, setLoadingItems] = useState(false);
 
   // Step 2: Requisition Details
+  const [selectableUnits, setSelectableUnits] = useState([]);
+  const [department, setDepartment] = useState('');
   const [urgency, setUrgency] = useState('Normal'); // 'Urgent' | 'Normal' | 'Not urgent'
   const [neededWithin, setNeededWithin] = useState('3 days');
   const [purpose, setPurpose] = useState('');
@@ -80,6 +83,27 @@ export default function NewRequestScreen() {
 
   useEffect(() => {
     fetchItems();
+    (async () => {
+      try {
+        const stored = await getSecureToken('userProfile');
+        if (stored) {
+          const u = JSON.parse(stored);
+          const role = (u.role || '').toLowerCase();
+          let units = [];
+          if (role === 'ao' || role === 'admin') {
+            units = ALL_UNITS;
+          } else if (Array.isArray(u.departments) && u.departments.length > 0) {
+            units = u.departments;
+          } else if (u.department) {
+            units = [u.department];
+          }
+          setSelectableUnits(units);
+          if (units.length === 1) {
+            setDepartment(units[0]);
+          }
+        }
+      } catch (e) {}
+    })();
   }, []);
 
   const selectedDays = NEEDED_WITHIN_CHIPS.find((c) => c.label === neededWithin)?.days || 3;
@@ -129,6 +153,10 @@ export default function NewRequestScreen() {
       setInlineError('Please select at least 1 stationery item to proceed.');
       return;
     }
+    if (selectableUnits.length > 0 && !department) {
+      setInlineError('Please select a Department before proceeding.');
+      return;
+    }
     if (urgency === 'Urgent' && !purpose.trim()) {
       setInlineError('Purpose / Reason is mandatory for Urgent requisitions.');
       return;
@@ -173,6 +201,7 @@ export default function NewRequestScreen() {
       const remarksString = summaryParts.join(' | ');
 
       const payload = {
+        department: department || undefined,
         items: cart.map((c) => ({ itemId: c.itemId, quantity: c.qty })),
         confirmation: {
           method: authResult.method || 'biometric',
@@ -202,6 +231,7 @@ export default function NewRequestScreen() {
 
   const resetForm = () => {
     setCart([]);
+    setDepartment(selectableUnits.length === 1 ? selectableUnits[0] : '');
     setUrgency('Normal');
     setNeededWithin('3 days');
     setPurpose('');
@@ -413,6 +443,50 @@ export default function NewRequestScreen() {
             </View>
           ) : null}
 
+          {/* Department / Unit Selection */}
+          <Card style={styles.formCard}>
+            <Text style={styles.formSectionTitle}>
+              Department <Text style={styles.requiredStar}>*</Text>
+            </Text>
+            <Text style={styles.formSectionSubtitle}>
+              {selectableUnits.length <= 1
+                ? 'Assigned requisition unit (read-only)'
+                : 'Select the department or unit this requisition is for'}
+            </Text>
+
+            <View style={styles.chipsContainer}>
+              {selectableUnits.map((unit) => {
+                const isSelected = department === unit;
+                const isSingle = selectableUnits.length === 1;
+                return (
+                  <TouchableOpacity
+                    key={unit}
+                    style={[
+                      styles.chip,
+                      isSelected && styles.chipSelected,
+                      isSingle && styles.chipReadOnly
+                    ]}
+                    onPress={() => {
+                      if (!isSingle) {
+                        setDepartment(unit);
+                        setInlineError('');
+                      }
+                    }}
+                    disabled={isSingle}
+                    activeOpacity={0.7}>
+                    <Text
+                      style={[
+                        styles.chipText,
+                        isSelected && styles.chipTextSelected
+                      ]}>
+                      {isSingle ? `🔒 ${unit}` : unit}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </Card>
+
           {/* Urgency Selection */}
           <Card style={styles.formCard}>
             <Text style={styles.formSectionTitle}>Requisition Urgency</Text>
@@ -562,6 +636,13 @@ export default function NewRequestScreen() {
 
           {/* Priority & Date Card */}
           <Card style={styles.reviewCard}>
+            {department ? (
+              <View style={styles.reviewMetaRow}>
+                <Text style={styles.reviewMetaLabel}>Department:</Text>
+                <Text style={styles.reviewMetaValue}>{department}</Text>
+              </View>
+            ) : null}
+
             <View style={styles.reviewMetaRow}>
               <Text style={styles.reviewMetaLabel}>Requisition Urgency:</Text>
               <View
@@ -670,6 +751,12 @@ export default function NewRequestScreen() {
           </Card>
 
           <Card style={styles.successRecapCard}>
+            {department ? (
+              <View style={styles.recapRow}>
+                <Text style={styles.recapLabel}>Department:</Text>
+                <Text style={styles.recapValue}>{department}</Text>
+              </View>
+            ) : null}
             <View style={styles.recapRow}>
               <Text style={styles.recapLabel}>Urgency Priority:</Text>
               <Text style={styles.recapValue}>{urgency}</Text>
@@ -1026,6 +1113,9 @@ const styles = StyleSheet.create({
   chipSelected: {
     backgroundColor: colors.infoSubtle,
     borderColor: colors.infoLight
+  },
+  chipReadOnly: {
+    opacity: 0.9
   },
   chipText: {
     color: colors.textMuted,

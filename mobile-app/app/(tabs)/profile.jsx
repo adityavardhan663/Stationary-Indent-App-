@@ -1,29 +1,132 @@
-import React, { useEffect, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, Alert } from 'react-native';
-import { useRouter } from 'expo-router';
-import { getSecureToken, deleteSecureToken } from '../../src/auth/storage';
+import React, { useCallback, useEffect, useState } from 'react';
+import { View, Text, StyleSheet, ScrollView, Alert, Switch, ActivityIndicator } from 'react-native';
+import { useRouter, useFocusEffect } from 'expo-router';
+import client from '../../src/api/client';
+import { getSecureToken, saveSecureToken, deleteSecureToken } from '../../src/auth/storage';
 import { getInstallationDeviceId } from '../../src/auth/deviceId';
+import { formatPersonWithBranch } from '../../src/constants/departments';
 import { colors, radii, spacing, typography } from '../../src/theme';
 import Card from '../../src/components/Card';
 import PrimaryButton from '../../src/components/PrimaryButton';
+import { triggerHaptic } from '../../src/utils/haptics';
+
+function formatRoleLabel(role) {
+  const r = (role || '').toLowerCase();
+  switch (r) {
+    case 'ao':
+      return 'ADMIN OFFICE (APPROVER)';
+    case 'hod':
+      return 'HOD (HEAD OF DEPARTMENT)';
+    case 'storekeeper':
+      return 'STOREKEEPER';
+    case 'admin':
+      return 'ADMINISTRATOR';
+    case 'staff':
+      return 'STAFF';
+    case 'faculty':
+      return 'FACULTY';
+    default:
+      return role ? role.toUpperCase() : 'MEMBER';
+  }
+}
 
 export default function ProfileScreen() {
   const router = useRouter();
   const [user, setUser] = useState(null);
   const [deviceId, setDeviceId] = useState('');
+  const [available, setAvailable] = useState(true);
+  const [availabilityLoading, setAvailabilityLoading] = useState(false);
+
+  const loadProfile = useCallback(async () => {
+    try {
+      const stored = await getSecureToken('userProfile');
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        setUser(parsed);
+        setAvailable(parsed?.available !== undefined ? Boolean(parsed.available) : true);
+      }
+      const devId = await getInstallationDeviceId();
+      setDeviceId(devId);
+    } catch (e) {}
+  }, []);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const stored = await getSecureToken('userProfile');
-        if (stored) {
-          setUser(JSON.parse(stored));
+    loadProfile();
+  }, [loadProfile]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadProfile();
+    }, [loadProfile])
+  );
+
+  const role = (user?.role || '').toLowerCase();
+  const isHod = role === 'hod';
+
+  const handleToggleAvailability = (nextVal) => {
+    if (!isHod || availabilityLoading) return;
+    triggerHaptic('selection');
+
+    const title = nextVal ? 'Mark Yourself Available' : 'Mark Yourself Unavailable';
+    const message = nextVal
+      ? 'Mark yourself available again?'
+      : 'Mark yourself unavailable? Requests from your department will be handled by the Admin Office.';
+
+    Alert.alert(title, message, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: nextVal ? 'Mark Available' : 'Mark Unavailable',
+        style: nextVal ? 'default' : 'destructive',
+        onPress: async () => {
+          const prevVal = available;
+          setAvailable(nextVal);
+          setAvailabilityLoading(true);
+          try {
+            const res = await client.patch('/users/me/availability', { available: nextVal });
+            const confirmedVal =
+              res.data?.data?.available !== undefined ? Boolean(res.data.data.available) : nextVal;
+            setAvailable(confirmedVal);
+
+            const updatedUser = { ...(user || {}), available: confirmedVal };
+            setUser(updatedUser);
+            await saveSecureToken('userProfile', JSON.stringify(updatedUser));
+            triggerHaptic('selection');
+          } catch (err) {
+            setAvailable(prevVal);
+            Alert.alert(
+              'Update Failed',
+              err.response?.data?.message || 'Could not update availability. Please try again.'
+            );
+          } finally {
+            setAvailabilityLoading(false);
+          }
         }
-        const devId = await getInstallationDeviceId();
-        setDeviceId(devId);
-      } catch (e) {}
-    })();
-  }, []);
+      }
+    ]);
+  };
+
+  const getDepartmentDisplay = () => {
+    if (isHod) {
+      const branch =
+        user?.department ||
+        (Array.isArray(user?.departments) && user.departments[0]) ||
+        'Department';
+      return `HOD · ${branch}`;
+    }
+    if (role === 'faculty' || role === 'staff') {
+      const units =
+        Array.isArray(user?.departments) && user.departments.length > 0
+          ? user.departments
+          : user?.department
+            ? [user.department]
+            : [];
+      return units.length > 0 ? `Departments: ${units.join(', ')}` : 'Departments: Not assigned';
+    }
+    if (role === 'ao') {
+      return 'Admin Office (Approver)';
+    }
+    return user?.department || 'Central Administration';
+  };
 
   const handleLogout = () => {
     Alert.alert(
@@ -44,7 +147,7 @@ export default function ProfileScreen() {
     );
   };
 
-  const roleName = user?.role ? user.role.toUpperCase() : 'FACULTY';
+  const roleName = formatRoleLabel(user?.role);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.contentContainer}>
@@ -54,8 +157,8 @@ export default function ProfileScreen() {
           <Text style={styles.avatarText}>{user?.name?.charAt(0) || 'U'}</Text>
         </View>
 
-        <Text style={styles.name}>{user?.name || 'Staff Member'}</Text>
-        <Text style={styles.dept}>{user?.department || 'Academic Department'}</Text>
+        <Text style={styles.name}>{formatPersonWithBranch(user, 'Staff Member')}</Text>
+        <Text style={styles.dept}>{getDepartmentDisplay()}</Text>
 
         <View style={styles.metaRow}>
           <View style={styles.rolePill}>
@@ -68,6 +171,51 @@ export default function ProfileScreen() {
           <Text style={styles.idValue}>{user?.staffId || 'Not assigned'}</Text>
         </View>
       </Card>
+
+      {/* HOD Availability Card (HOD role only) */}
+      {isHod && (
+        <Card style={styles.sectionCard}>
+          <View style={styles.availabilityRow}>
+            <View style={{ flex: 1, paddingRight: spacing.md }}>
+              <Text style={styles.sectionTitle}>HOD Availability</Text>
+              <View style={styles.availabilityStatusRow}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    available ? styles.statusDotAvailable : styles.statusDotUnavailable
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.availabilityStatusText,
+                    available ? styles.statusTextAvailable : styles.statusTextUnavailable
+                  ]}>
+                  {available ? 'Available' : 'Unavailable'}
+                </Text>
+              </View>
+              <Text style={styles.availabilityHint}>
+                {available
+                  ? 'New requisitions from your department come to you first.'
+                  : 'Requests from your department are routed to the Admin Office.'}
+              </Text>
+            </View>
+
+            <View style={styles.switchWrapper}>
+              {availabilityLoading ? (
+                <ActivityIndicator size="small" color={colors.primaryLight} />
+              ) : (
+                <Switch
+                  value={available}
+                  onValueChange={handleToggleAvailability}
+                  trackColor={{ false: colors.dangerBorder, true: colors.success }}
+                  thumbColor="#ffffff"
+                  disabled={availabilityLoading}
+                />
+              )}
+            </View>
+          </View>
+        </Card>
+      )}
 
       {/* Device & Security Card */}
       <Card style={styles.sectionCard}>
@@ -98,10 +246,18 @@ export default function ProfileScreen() {
       <Card style={styles.infoCard}>
         <Text style={styles.appTitle}>Stationery Indent Portal</Text>
         <Text style={styles.appSubtitle}>
-          College Paperless Requisition & Central Store Management System
+          College Paperless Requisition &amp; Central Store Management System
         </Text>
         <Text style={styles.appVersion}>Version 2.4.0 &bull; Secure Institutional Build</Text>
       </Card>
+
+      {/* Account Security: Change Password */}
+      <PrimaryButton
+        title="🔐 Change Password"
+        variant="secondary"
+        onPress={() => router.push('/change-password')}
+        style={styles.changePwBtn}
+      />
 
       {/* Log Out Action */}
       <PrimaryButton
@@ -253,7 +409,54 @@ const styles = StyleSheet.create({
     fontSize: typography.xs - 1,
     marginTop: spacing.xs
   },
+  changePwBtn: {
+    marginBottom: spacing.md
+  },
   logoutBtn: {
     marginBottom: spacing.xl
+  },
+  availabilityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between'
+  },
+  availabilityStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: spacing.xs,
+    marginBottom: spacing.xxs
+  },
+  statusDot: {
+    width: 9,
+    height: 9,
+    borderRadius: radii.full,
+    marginRight: spacing.xs
+  },
+  statusDotAvailable: {
+    backgroundColor: colors.successLight
+  },
+  statusDotUnavailable: {
+    backgroundColor: colors.dangerLight
+  },
+  availabilityStatusText: {
+    fontSize: typography.sm,
+    fontWeight: '700'
+  },
+  statusTextAvailable: {
+    color: colors.successLight
+  },
+  statusTextUnavailable: {
+    color: colors.dangerLight
+  },
+  availabilityHint: {
+    color: colors.textMuted,
+    fontSize: typography.xs,
+    lineHeight: 16,
+    marginTop: 2
+  },
+  switchWrapper: {
+    minWidth: 52,
+    alignItems: 'center',
+    justifyContent: 'center'
   }
 });
