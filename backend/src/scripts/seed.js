@@ -14,7 +14,15 @@ async function run() {
     const summary = await seedDatabase();
 
     console.log('[Seed Script] Seeding completed successfully.');
-    console.log(`[Seed Script] Users - Created: ${summary.usersCreated}, Skipped: ${summary.usersSkipped}`);
+    console.log(
+      `[Seed Script] Users - Created: ${summary.usersCreated}, Matched: ${summary.usersMatched}, Mismatched: ${summary.usersMismatched}, Skipped: ${summary.usersSkipped}`
+    );
+    if (Array.isArray(summary.mismatches) && summary.mismatches.length > 0) {
+      for (const m of summary.mismatches) {
+        const fields = m.diffs.map(d => `${d.field}: ${JSON.stringify(d.current)} != ${JSON.stringify(d.expected)}`).join('; ');
+        console.log(`[Seed Script] Mismatch preserved (not overwritten) - ${m.staffId}: ${fields}`);
+      }
+    }
     console.log(`[Seed Script] Items - Created: ${summary.itemsCreated}, Skipped: ${summary.itemsSkipped}`);
   } catch (err) {
     console.error('[Seed Script Error] Seeding process failed:', err.message);
