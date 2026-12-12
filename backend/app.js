@@ -10,6 +10,7 @@ const indentsRoutes = require('./src/routes/indents');
 const reportsRoutes = require('./src/routes/reports');
 const usersRoutes = require('./src/routes/users');
 const auditRoutes = require('./src/routes/audit');
+const unitsRoutes = require('./src/routes/units');
 
 const app = express();
 
@@ -39,6 +40,7 @@ app.use('/api/indents', indentsRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/users', usersRoutes);
 app.use('/api/audit', auditRoutes);
+app.use('/api/units', unitsRoutes);
 
 // 404 Fallback for unknown API routes
 app.use('/api', (req, res, next) => {
