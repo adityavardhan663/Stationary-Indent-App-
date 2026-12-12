@@ -65,7 +65,7 @@ const indentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['REQUESTED', 'APPROVED', 'ISSUED', 'REJECTED', 'CANCELLED'],
+    enum: ['REQUESTED', 'HOD_APPROVED', 'APPROVED', 'ISSUED', 'REJECTED', 'CANCELLED'],
     default: 'REQUESTED',
     index: true
   },
@@ -76,6 +76,41 @@ const indentSchema = new mongoose.Schema({
   },
   approvedAt: {
     type: Date
+  },
+  hodApprovedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
+  hodApprovedAt: {
+    type: Date
+  },
+  aoApprovedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
+  aoApprovedAt: {
+    type: Date
+  },
+  rejectedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
+  rejectedAt: {
+    type: Date
+  },
+  rejectedStage: {
+    type: String,
+    enum: ['HOD', 'AO']
+  },
+  rejectionReason: {
+    type: String,
+    trim: true,
+    maxlength: 500
+  },
+  hodSkipped: {
+    type: Boolean,
+    default: false,
+    select: false
   },
   issuedBy: {
     type: mongoose.Schema.Types.ObjectId,
@@ -113,5 +148,6 @@ const indentSchema = new mongoose.Schema({
 
 indentSchema.index({ requester: 1, createdAt: -1 });
 indentSchema.index({ status: 1, createdAt: -1 });
+indentSchema.index({ department: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Indent', indentSchema);

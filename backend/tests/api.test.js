@@ -74,6 +74,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [
           { itemId: testItemId, quantity: 2 }
         ],
@@ -102,6 +103,24 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
   });
 
   await t.test('7. Storekeeper Issues Indent (Atomic Stock Deduction & Ledger)', async () => {
+    // Approve via HOD + AO first (issue now requires APPROVED)
+    const hodLogin = await request(app)
+      .post('/api/auth/login')
+      .send({ staffId: 'HOD01', password: 'Password@123' });
+    const aoLogin = await request(app)
+      .post('/api/auth/login')
+      .send({ staffId: 'AO01', password: 'Password@123' });
+
+    const hodApp = await request(app)
+      .patch(`/api/indents/${createdIndentId}/hod-approve`)
+      .set('Authorization', `Bearer ${hodLogin.body.data.token}`);
+    assert.strictEqual(hodApp.statusCode, 200);
+
+    const aoApp = await request(app)
+      .patch(`/api/indents/${createdIndentId}/ao-approve`)
+      .set('Authorization', `Bearer ${aoLogin.body.data.token}`);
+    assert.strictEqual(aoApp.statusCode, 200);
+
     // Check initial stock
     const itemsResBefore = await request(app)
       .get('/api/items')
@@ -263,11 +282,12 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
   });
 
   await t.test('12. Inventory Integrity - Abort transaction on insufficient stock', async () => {
-    // Attempt indent with quantity far exceeding available stock
+    // Attempt indent with quantity that exceeds available stock when validated
     const badIndentRes = await request(app)
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [
           { itemId: testItemId, quantity: 1 } // valid
         ],
@@ -276,6 +296,12 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       });
     assert.strictEqual(badIndentRes.statusCode, 201);
     const overdraftIndentId = badIndentRes.body.data._id;
+
+    // Approve via HOD + AO so issue reaches stock/qty validation
+    const hodLogin = await request(app).post('/api/auth/login').send({ staffId: 'HOD01', password: 'Password@123' });
+    const aoLogin = await request(app).post('/api/auth/login').send({ staffId: 'AO01', password: 'Password@123' });
+    await request(app).patch(`/api/indents/${overdraftIndentId}/hod-approve`).set('Authorization', `Bearer ${hodLogin.body.data.token}`);
+    await request(app).patch(`/api/indents/${overdraftIndentId}/ao-approve`).set('Authorization', `Bearer ${aoLogin.body.data.token}`);
 
     // Check current stock
     const itemsBefore = await request(app)
@@ -410,6 +436,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         remarks: 'HOD Approval Test Indent'
@@ -417,18 +444,19 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
     assert.strictEqual(newIndentRes.statusCode, 201);
     const testHodIndentId = newIndentRes.body.data._id;
 
-    // 17c: HOD approves the indent
+    // 17c: HOD approves the indent (alias /approve -> HOD_APPROVED)
     const approveRes = await request(app)
       .patch(`/api/indents/${testHodIndentId}/approve`)
       .set('Authorization', `Bearer ${hodToken}`);
     assert.strictEqual(approveRes.statusCode, 200);
-    assert.strictEqual(approveRes.body.data.indent.status, 'APPROVED');
+    assert.strictEqual(approveRes.body.data.indent.status, 'HOD_APPROVED');
 
     // 17d: Faculty submits another indent for testing HOD rejection
     const rejectIndentRes = await request(app)
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         remarks: 'HOD Rejection Test Indent'
@@ -444,12 +472,12 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
     assert.strictEqual(rejectRes.statusCode, 200);
     assert.strictEqual(rejectRes.body.data.indent.status, 'REJECTED');
 
-    // 17f: Storekeeper cannot issue a REJECTED indent (400 Bad Request)
+    // 17f: Storekeeper cannot issue a REJECTED indent (409 Conflict)
     const issueRejectedRes = await request(app)
       .patch(`/api/indents/${testRejectIndentId}/issue`)
       .set('Authorization', `Bearer ${storekeeperToken}`)
       .send({ remarks: 'Attempt to issue rejected' });
-    assert.strictEqual(issueRejectedRes.statusCode, 400);
+    assert.strictEqual(issueRejectedRes.statusCode, 409);
   });
 
   await t.test('18. Indent Optional Fields - Structured, Legacy Remarks, Validation & Precedence', async () => {
@@ -458,6 +486,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         urgency: '  urgent ',
@@ -481,6 +510,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         remarks: legacyRemarks
@@ -498,6 +528,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         urgency: 'Urgent',
@@ -516,6 +547,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' },
         urgency: '   ',
@@ -538,6 +570,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-aditya' }
       });
@@ -550,6 +583,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         urgency: 'SUPER_HIGH'
       });
@@ -560,6 +594,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         neededBy: 'not-a-valid-date'
       });
@@ -569,6 +604,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         neededBy: '2026-02-30'
       });
@@ -578,6 +614,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         neededBy: '30 Feb 2026'
       });
@@ -588,6 +625,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         purpose: 12345
       });
@@ -597,6 +635,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         notes: { text: 'invalid' }
       });
@@ -606,6 +645,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         neededWithin: ['3 days']
       });
@@ -655,6 +695,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-does-not-exist' }
       });
@@ -665,6 +706,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-unapproved-p3' }
       });
@@ -675,6 +717,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-phone-meera' }
       });
@@ -736,6 +779,7 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .post('/api/indents')
       .set('Authorization', `Bearer ${facultyToken}`)
       .send({
+        department: 'CSE',
         items: [{ itemId: testItemId, quantity: 1 }],
         confirmation: { method: 'biometric', deviceId: 'dev-unapproved-p3' },
         remarks: 'Created with newly approved device'
