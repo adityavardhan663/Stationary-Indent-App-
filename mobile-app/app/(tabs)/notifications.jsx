@@ -17,6 +17,7 @@ import {
   extractNotificationDepartment
 } from '../../src/api/notifications';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared } from '../../src/auth/session';
 import { useNotifications } from '../../src/context/NotificationContext';
 import Card from '../../src/components/Card';
 import DepartmentBadge from '../../src/components/DepartmentBadge';
@@ -76,6 +77,11 @@ export default function NotificationsScreen() {
 
   useEffect(() => {
     loadNotifications();
+    return onSessionCleared(() => {
+      setNotifications([]);
+      setUserRole('faculty');
+      setError(null);
+    });
   }, [loadNotifications]);
 
   useFocusEffect(

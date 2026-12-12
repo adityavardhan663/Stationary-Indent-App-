@@ -10,6 +10,7 @@ import {
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared } from '../../src/auth/session';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
 import StatusTimeline from '../../src/components/StatusTimeline';
 import StatusBadge from '../../src/components/StatusBadge';
@@ -53,6 +54,11 @@ export default function HistoryScreen() {
 
   useEffect(() => {
     fetchHistory();
+    return onSessionCleared(() => {
+      setIndents([]);
+      setExpandedIds({});
+      setError(null);
+    });
   }, []);
 
   const onRefresh = () => {

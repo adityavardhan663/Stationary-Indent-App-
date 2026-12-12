@@ -16,6 +16,7 @@ import {
 import { useLocalSearchParams, useFocusEffect } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared, useSession } from '../../src/auth/session';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
 import { ALL_UNITS, formatPersonWithBranch } from '../../src/constants/departments';
 import StatusTimeline from '../../src/components/StatusTimeline';
@@ -42,6 +43,7 @@ const AO_SECTIONS = [
 export default function ApprovalsScreen() {
   const params = useLocalSearchParams();
   const { refreshUnreadCount } = useNotifications();
+  const { profileVersion } = useSession();
   const [activeTab, setActiveTab] = useState('pending'); // 'pending' | 'decided'
   const [selectedDept, setSelectedDept] = useState('All');
   const [pendingIndents, setPendingIndents] = useState([]);
@@ -144,7 +146,20 @@ export default function ApprovalsScreen() {
 
   useEffect(() => {
     fetchApprovals();
-  }, [fetchApprovals]);
+  }, [fetchApprovals, profileVersion]);
+
+  useEffect(() => {
+    return onSessionCleared(() => {
+      setUser(null);
+      setPendingIndents([]);
+      setDecidedIndents([]);
+      setExpandedIds({});
+      setError(null);
+      setRejectModalVisible(false);
+      setSelectedIndent(null);
+      setRejectReason('');
+    });
+  }, []);
 
   useFocusEffect(
     useCallback(() => {

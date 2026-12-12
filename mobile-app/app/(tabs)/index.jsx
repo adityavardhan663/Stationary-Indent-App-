@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared, useSession } from '../../src/auth/session';
 import client from '../../src/api/client';
 import { formatPersonWithBranch } from '../../src/constants/departments';
 import { colors, radii, spacing, typography } from '../../src/theme';
@@ -20,6 +21,7 @@ import { useNotifications } from '../../src/context/NotificationContext';
 export default function HomeScreen() {
   const router = useRouter();
   const { refreshUnreadCount } = useNotifications();
+  const { profileVersion } = useSession();
   const [user, setUser] = useState(null);
   const [recentIndent, setRecentIndent] = useState(null);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
@@ -101,7 +103,17 @@ export default function HomeScreen() {
 
   useEffect(() => {
     loadHomeData();
-  }, [loadHomeData]);
+  }, [loadHomeData, profileVersion]);
+
+  useEffect(() => {
+    return onSessionCleared(() => {
+      setUser(null);
+      setRecentIndent(null);
+      setPendingApprovalsCount(0);
+      setAwaitingIssueCount(0);
+      setLowStockCount(0);
+    });
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
