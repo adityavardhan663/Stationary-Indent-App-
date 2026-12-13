@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, ScrollView, Alert, Switch, ActivityIndicator } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import client from '../../src/api/client';
-import { getSecureToken, saveSecureToken, deleteSecureToken } from '../../src/auth/storage';
+import { getSecureToken, saveSecureToken } from '../../src/auth/storage';
+import { clearSession, onSessionCleared, useSession } from '../../src/auth/session';
 import { getInstallationDeviceId } from '../../src/auth/deviceId';
 import { formatPersonWithBranch } from '../../src/constants/departments';
 import { colors, radii, spacing, typography } from '../../src/theme';
@@ -32,6 +33,7 @@ function formatRoleLabel(role) {
 
 export default function ProfileScreen() {
   const router = useRouter();
+  const { profileVersion } = useSession();
   const [user, setUser] = useState(null);
   const [deviceId, setDeviceId] = useState('');
   const [available, setAvailable] = useState(true);
@@ -44,6 +46,9 @@ export default function ProfileScreen() {
         const parsed = JSON.parse(stored);
         setUser(parsed);
         setAvailable(parsed?.available !== undefined ? Boolean(parsed.available) : true);
+      } else {
+        setUser(null);
+        setAvailable(true);
       }
       const devId = await getInstallationDeviceId();
       setDeviceId(devId);
@@ -52,7 +57,15 @@ export default function ProfileScreen() {
 
   useEffect(() => {
     loadProfile();
-  }, [loadProfile]);
+  }, [loadProfile, profileVersion]);
+
+  useEffect(() => {
+    return onSessionCleared(() => {
+      setUser(null);
+      setAvailable(true);
+      setAvailabilityLoading(false);
+    });
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -138,8 +151,13 @@ export default function ProfileScreen() {
           text: 'Log Out',
           style: 'destructive',
           onPress: async () => {
-            await deleteSecureToken('authToken');
-            await deleteSecureToken('userProfile');
+            setUser(null);
+            setAvailable(true);
+            setAvailabilityLoading(false);
+            await clearSession();
+            if (router.canDismiss?.()) {
+              router.dismissAll();
+            }
             router.replace('/login');
           }
         }

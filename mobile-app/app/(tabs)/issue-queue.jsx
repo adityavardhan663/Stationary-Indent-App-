@@ -11,6 +11,7 @@ import {
 import { useLocalSearchParams } from 'expo-router';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared } from '../../src/auth/session';
 import { parseIndentDetails } from '../../src/utils/indentDetails';
 import { formatPersonWithBranch } from '../../src/constants/departments';
 import StatusBadge from '../../src/components/StatusBadge';
@@ -104,6 +105,13 @@ export default function IssueQueueScreen() {
 
   useEffect(() => {
     fetchQueue();
+    return onSessionCleared(() => {
+      setIndents([]);
+      setStockMap({});
+      setIssueQuantities({});
+      setExpandedIds({});
+      setError(null);
+    });
   }, [fetchQueue]);
 
   useEffect(() => {

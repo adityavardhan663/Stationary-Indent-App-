@@ -12,7 +12,8 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import client from '../src/api/client';
-import { getSecureToken, saveSecureToken, deleteSecureToken } from '../src/auth/storage';
+import { getSecureToken } from '../src/auth/storage';
+import { clearSession, saveAuthenticatedSession } from '../src/auth/session';
 import { colors, radii, spacing, typography, layout } from '../src/theme';
 import Card from '../src/components/Card';
 import PrimaryButton from '../src/components/PrimaryButton';
@@ -104,7 +105,7 @@ export default function ChangePasswordScreen() {
         if (stored) {
           const profile = JSON.parse(stored);
           profile.mustChangePassword = false;
-          await saveSecureToken('userProfile', JSON.stringify(profile));
+          await saveAuthenticatedSession(null, profile);
         }
       } catch (e) {}
 
@@ -139,11 +140,13 @@ export default function ChangePasswordScreen() {
   };
 
   const handleLogout = async () => {
-    await deleteSecureToken('authToken');
-    await deleteSecureToken('userProfile');
+    await clearSession();
     setCurrentPassword('');
     setNewPassword('');
     setConfirmPassword('');
+    if (router.canDismiss?.()) {
+      router.dismissAll();
+    }
     router.replace('/login');
   };
 

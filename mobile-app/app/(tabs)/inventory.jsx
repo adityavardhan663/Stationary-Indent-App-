@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import client from '../../src/api/client';
 import { getSecureToken } from '../../src/auth/storage';
+import { onSessionCleared } from '../../src/auth/session';
 import Card from '../../src/components/Card';
 import ScreenHeader from '../../src/components/ScreenHeader';
 import EmptyState from '../../src/components/EmptyState';
@@ -43,6 +44,12 @@ export default function InventoryScreen() {
 
   useEffect(() => {
     fetchInventory();
+    return onSessionCleared(() => {
+      setItems([]);
+      setSearch('');
+      setLowStockOnly(false);
+      setError(null);
+    });
   }, [fetchInventory]);
 
   const onRefresh = () => {

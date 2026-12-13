@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { AppState } from 'react-native';
 import { getUnreadCount, getNotifications } from '../api/notifications';
 import { getSecureToken } from '../auth/storage';
+import { onSessionCleared } from '../auth/session';
 
 const NotificationContext = createContext({
   unreadCount: 0,
@@ -20,6 +21,7 @@ export function NotificationProvider({ children }) {
   const prevCountRef = useRef(null);
   const appStateRef = useRef(AppState.currentState);
   const bannerTimerRef = useRef(null);
+  const intervalRef = useRef(null);
 
   const dismissBanner = useCallback(() => {
     setBannerVisible(false);
@@ -29,11 +31,28 @@ export function NotificationProvider({ children }) {
     }
   }, []);
 
+  const resetNotificationState = useCallback(() => {
+    setUnreadCount(0);
+    setBannerVisible(false);
+    setBannerMessage('');
+    prevCountRef.current = null;
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+  }, []);
+
   const refreshUnreadCount = useCallback(async ({ showBannerOnIncrease = true } = {}) => {
     try {
       const token = await getSecureToken('authToken');
       if (!token) {
         setUnreadCount(0);
+        setBannerVisible(false);
+        setBannerMessage('');
         prevCountRef.current = null;
         return 0;
       }
@@ -73,7 +92,7 @@ export function NotificationProvider({ children }) {
   useEffect(() => {
     refreshUnreadCount({ showBannerOnIncrease: false });
 
-    const interval = setInterval(() => {
+    intervalRef.current = setInterval(() => {
       if (appStateRef.current === 'active') {
         refreshUnreadCount({ showBannerOnIncrease: true });
       }
@@ -87,12 +106,20 @@ export function NotificationProvider({ children }) {
       }
     });
 
+    const unsubClear = onSessionCleared(() => {
+      resetNotificationState();
+    });
+
     return () => {
-      clearInterval(interval);
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
       subscription?.remove();
+      unsubClear();
       if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
     };
-  }, [refreshUnreadCount]);
+  }, [refreshUnreadCount, resetNotificationState]);
 
   return (
     <NotificationContext.Provider

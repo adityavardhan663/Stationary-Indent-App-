@@ -2,7 +2,8 @@
 import axios from 'axios';
 import { Platform } from 'react-native';
 import { router } from 'expo-router';
-import { getSecureToken, deleteSecureToken } from '../auth/storage';
+import { getSecureToken } from '../auth/storage';
+import { clearSession } from '../auth/session';
 
 // Your laptop's IP can be configured through EXPO_PUBLIC_DEV_IP.
 // The fallback is your previously configured laptop IP.
@@ -57,13 +58,15 @@ client.interceptors.response.use(
         isRedirectingToLogin = true;
 
         try {
-          await deleteSecureToken('authToken');
-          await deleteSecureToken('userProfile');
+          await clearSession();
         } catch (e) {
           // Ignore storage delete errors
         }
 
         try {
+          if (router.canDismiss?.()) {
+            router.dismissAll();
+          }
           router.replace('/login');
         } catch (e) {
           // Ignore navigation errors

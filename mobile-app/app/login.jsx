@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   View,
   Text,
@@ -8,11 +8,12 @@ import {
   Alert,
   KeyboardAvoidingView,
   ScrollView,
-  Platform
+  Platform,
+  BackHandler
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import client from '../src/api/client';
-import { saveSecureToken } from '../src/auth/storage';
+import { saveAuthenticatedSession } from '../src/auth/session';
 import { getInstallationDeviceId } from '../src/auth/deviceId';
 import { colors, radii, spacing, typography, layout } from '../src/theme';
 import PrimaryButton from '../src/components/PrimaryButton';
@@ -25,6 +26,14 @@ export default function LoginScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== 'android') return undefined;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+      return () => sub.remove();
+    }, [])
+  );
 
   const handleLogin = async () => {
     setErrorMessage('');
@@ -54,8 +63,7 @@ export default function LoginScreen() {
           return;
         }
 
-        await saveSecureToken('authToken', res.data.data.token);
-        await saveSecureToken('userProfile', JSON.stringify(user));
+        await saveAuthenticatedSession(res.data.data.token, user);
 
         if (user?.mustChangePassword) {
           router.replace('/change-password');
