@@ -51,6 +51,13 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  tokenVersion: {
+    type: Number,
+    default: 0
+  },
+  passwordChangedAt: {
+    type: Date
+  },
   phone: {
     type: String,
     trim: true

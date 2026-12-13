@@ -18,6 +18,7 @@ import {
   Loader2
 } from 'lucide-react';
 import LoginPage from './components/LoginPage';
+import ForcePasswordChangePage from './components/ForcePasswordChangePage';
 import IssueQueue from './components/IssueQueue';
 import {
   isAllowedDashboardRole,
@@ -26,6 +27,12 @@ import {
   resolveTabForUrl,
   UNAUTHORIZED_MESSAGE
 } from './utils/authAccess';
+import {
+  requiresPasswordChange,
+  performLogout,
+  isMustChangePasswordResponse,
+  createTempPasswordNotice
+} from './utils/sessionSecurity';
 import { getDeviceActionKey, updateDeviceApproval } from './utils/deviceApi';
 import {
   DEFAULT_ACADEMIC_UNITS,
@@ -75,6 +82,8 @@ export default function App() {
   const [editUserTarget, setEditUserTarget] = useState(null);
   const [editUserForm, setEditUserForm] = useState(null);
   const [editUserError, setEditUserError] = useState('');
+  const [tempPasswordNotice, setTempPasswordNotice] = useState(null);
+  const logoutInFlightRef = useRef(false);
   const [stockInForm, setStockInForm] = useState({ itemId: '', quantity: 10, reference: 'INV-2026-901', supplier: 'Central Stationery Depot' });
   const [searchFilter, setSearchFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -104,6 +113,7 @@ export default function App() {
     setLowStock([]);
     setAuditLogs([]);
     setUsersList([]);
+    setTempPasswordNotice(null);
     setPendingDeviceKeys({});
     inFlightDeviceKeysRef.current.clear();
     setActiveTab('dashboard');
@@ -137,13 +147,24 @@ export default function App() {
               clearSession(UNAUTHORIZED_MESSAGE);
               return;
             }
-            const user = { ...json.data, token: storedToken };
-            const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+            const user = {
+              ...json.data,
+              mustChangePassword: Boolean(json.data.mustChangePassword),
+              token: storedToken
+            };
+            localStorage.setItem('stationery_user', JSON.stringify(user));
             setAuthError('');
             setCurrentUser(user);
-            setActiveTab(resolvedTab);
-            if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
-              window.history.replaceState(null, '', `/${resolvedTab}`);
+            if (requiresPasswordChange(user)) {
+              if (window.location.pathname !== '/change-password') {
+                window.history.replaceState(null, '', '/change-password');
+              }
+            } else {
+              const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+              setActiveTab(resolvedTab);
+              if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
+                window.history.replaceState(null, '', `/${resolvedTab}`);
+              }
             }
           } else {
             clearSession('');
@@ -170,12 +191,22 @@ export default function App() {
       return;
     }
 
-    const userSession = { ...user, token };
+    const normalizedUser = { ...user, mustChangePassword: Boolean(user?.mustChangePassword) };
+    const userSession = { ...normalizedUser, token };
     localStorage.setItem('stationery_token', token);
-    localStorage.setItem('stationery_user', JSON.stringify(user));
-    const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+    localStorage.setItem('stationery_user', JSON.stringify(normalizedUser));
     setAuthError('');
     setCurrentUser(userSession);
+
+    if (requiresPasswordChange(userSession)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      showNotification('Password change required before accessing dashboard.', 'error');
+      return;
+    }
+
+    const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
     setActiveTab(resolvedTab);
     if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
       window.history.replaceState(null, '', `/${resolvedTab}`);
@@ -183,12 +214,38 @@ export default function App() {
     showNotification(`Welcome, ${user.name} (${user.role.toUpperCase()})`);
   };
 
-  // Logout handler
-  const handleLogout = () => {
-    clearSession('');
+  // Handler after mandatory password change succeeds (stores replacement JWT cleanly)
+  const handlePasswordChanged = ({ token, user }) => {
+    const normalizedUser = { ...user, mustChangePassword: Boolean(user?.mustChangePassword) };
+    const userSession = { ...normalizedUser, token };
+    localStorage.setItem('stationery_token', token);
+    localStorage.setItem('stationery_user', JSON.stringify(normalizedUser));
+    setCurrentUser(userSession);
+    const defaultTab = getDefaultTabId(normalizedUser.role) || 'queue';
+    setActiveTab(defaultTab);
+    if (window.location.pathname !== `/${defaultTab}`) {
+      window.history.replaceState(null, '', `/${defaultTab}`);
+    }
+    showNotification('Password updated successfully!');
+  };
+
+  // Logout handler (calls backend /auth/logout to invalidate tokenVersion, then clears local state)
+  const handleLogout = async () => {
+    await performLogout({
+      token: currentUser?.token,
+      apiBase: API_BASE,
+      inFlightRef: logoutInFlightRef,
+      clearLocalSession: () => clearSession('')
+    });
   };
 
   const navigateToTab = (tabId) => {
+    if (requiresPasswordChange(currentUser)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      return;
+    }
     const allowed = getAllowedTabIds(currentUser?.role);
     if (!allowed.includes(tabId)) {
       const fallback = getDefaultTabId(currentUser?.role);
@@ -206,14 +263,35 @@ export default function App() {
     }
   };
 
-  // Safe fetch wrapper that handles 401 unauthenticated responses
+  // Safe fetch wrapper that handles 401 and 403 MUST_CHANGE_PASSWORD responses
   const authFetch = async (url, options = {}) => {
     const headers = { ...getAuthHeaders(), ...(options.headers || {}) };
     const res = await fetch(url, { ...options, headers });
     if (res.status === 401) {
-      handleLogout();
+      clearSession('');
       showNotification('Session expired. Please log in again.', 'error');
       throw new Error('Unauthorized');
+    }
+    if (res.status === 403) {
+      const body = await res.clone().json().catch(() => null);
+      if (isMustChangePasswordResponse(res.status, body)) {
+        setCurrentUser(prev => {
+          if (!prev) return prev;
+          const next = { ...prev, mustChangePassword: true };
+          localStorage.setItem('stationery_user', JSON.stringify(next));
+          return next;
+        });
+        setItems([]);
+        setIndents([]);
+        setLowStock([]);
+        setAuditLogs([]);
+        setUsersList([]);
+        if (typeof window !== 'undefined' && window.location.pathname !== '/change-password') {
+          window.history.replaceState(null, '', '/change-password');
+        }
+        showNotification('Password change required before continuing.', 'error');
+        throw new Error('MUST_CHANGE_PASSWORD');
+      }
     }
     return res;
   };
@@ -277,7 +355,7 @@ export default function App() {
         }
       }
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      if (err.message !== 'Unauthorized' && err.message !== 'MUST_CHANGE_PASSWORD') {
         console.warn('Backend sync warning:', err.message);
       }
     } finally {
@@ -285,9 +363,9 @@ export default function App() {
     }
   };
 
-  // Sync data whenever currentUser changes
+  // Sync data whenever currentUser changes (only after mandatory password change is resolved)
   useEffect(() => {
-    if (currentUser?.token) {
+    if (currentUser?.token && !requiresPasswordChange(currentUser)) {
       fetchData();
     }
   }, [currentUser]);
@@ -301,6 +379,19 @@ export default function App() {
         window.history.replaceState(null, '', '/login');
       }
       return;
+    }
+
+    if (requiresPasswordChange(currentUser)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      const handleForcedPopState = () => {
+        if (window.location.pathname !== '/change-password') {
+          window.history.replaceState(null, '', '/change-password');
+        }
+      };
+      window.addEventListener('popstate', handleForcedPopState);
+      return () => window.removeEventListener('popstate', handleForcedPopState);
     }
 
     const allowed = getAllowedTabIds(currentUser.role);
@@ -493,23 +584,32 @@ export default function App() {
     }
   };
 
-  // Reset password (Admin)
-  const handleResetUserPassword = async (userId, userName) => {
-    if (!window.confirm(`Reset password for ${userName} to default ('Password@123')?`)) return;
+  // Reset password (Admin — generates secure one-time temporary password on backend)
+  const handleResetUserPassword = async (userId, userName, staffId = '') => {
+    if (!window.confirm(`Reset password for ${userName} and generate a new one-time temporary password?`)) return;
     setLoading(true);
     try {
       const res = await authFetch(`${API_BASE}/users/${userId}/reset-password`, {
         method: 'POST',
-        body: JSON.stringify({ tempPassword: 'Password@123' })
+        body: JSON.stringify({})
       });
       const json = await res.json();
       if (res.ok) {
-        showNotification(json.data?.message || `Password reset for ${userName}`);
+        const notice = createTempPasswordNotice({
+          action: 'Password Reset',
+          staffId,
+          name: userName,
+          temporaryPassword: json.data?.temporaryPassword
+        });
+        if (notice) {
+          setTempPasswordNotice(notice);
+        }
+        showNotification(`Temporary password generated for ${userName}`);
       } else {
         showNotification(json.message || 'Password reset failed', 'error');
       }
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      if (err.message !== 'Unauthorized' && err.message !== 'MUST_CHANGE_PASSWORD') {
         showNotification('Error resetting password: ' + err.message, 'error');
       }
     } finally {
@@ -544,6 +644,15 @@ export default function App() {
       const json = await res.json();
       if (res.ok) {
         const created = json.data || payload;
+        const notice = createTempPasswordNotice({
+          action: 'New Account Created',
+          staffId: created.staffId || payload.staffId,
+          name: created.name || payload.name,
+          temporaryPassword: created.temporaryPassword
+        });
+        if (notice) {
+          setTempPasswordNotice(notice);
+        }
         showNotification(`${(created.role || payload.role).toUpperCase()} '${created.name}' (${created.staffId}) created successfully!`);
         setNewUserModal(false);
         setCreateUserError('');
@@ -662,6 +771,17 @@ export default function App() {
   // If user is not authenticated or not an allowed dashboard role, render dedicated Login Page
   if (!currentUser || !isAllowedDashboardRole(currentUser.role)) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} initialError={authError} />;
+  }
+
+  // Mandatory password change gate (cannot be bypassed by navigation or refresh)
+  if (requiresPasswordChange(currentUser)) {
+    return (
+      <ForcePasswordChangePage
+        currentUser={currentUser}
+        onPasswordChanged={handlePasswordChanged}
+        onLogout={handleLogout}
+      />
+    );
   }
 
   // Computed state
@@ -1329,7 +1449,7 @@ export default function App() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleResetUserPassword(u._id, u.name)}
+                              onClick={() => handleResetUserPassword(u._id, u.name, u.staffId)}
                               className="btn-secondary"
                               style={{ fontSize: 12, padding: '4px 10px' }}>
                               Reset Password
@@ -1600,8 +1720,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div style={{ fontSize: 12, color: '#64748b', background: '#f8fafc', padding: 10, borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                Default initial password will be set to: <code>Password@123</code>.
+              <div style={{ fontSize: 12, color: '#475569', background: '#f8fafc', padding: 10, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                A secure one-time temporary password will be generated automatically and displayed once after creation.
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 10 }}>
@@ -1759,6 +1879,49 @@ export default function App() {
                 <button type="submit" disabled={loading} className="btn-primary">Save Changes</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: One-Time Temporary Password Display */}
+      {tempPasswordNotice && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1100 }}>
+          <div style={{ background: '#fff', width: 460, maxWidth: '92vw', borderRadius: 10, overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)' }}>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', background: '#fffbeb', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3 style={{ fontSize: 16, color: '#92400e', margin: 0 }}>{tempPasswordNotice.action} — One-Time Temporary Password</h3>
+              <button type="button" onClick={() => setTempPasswordNotice(null)} style={{ background: 'none', fontSize: 18 }}>&times;</button>
+            </div>
+            <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ fontSize: 13, color: '#334155' }}>
+                Account: <strong>{tempPasswordNotice.name}</strong> (<code>{tempPasswordNotice.staffId}</code>)
+              </div>
+              <div style={{ padding: 12, borderRadius: 8, background: '#f8fafc', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <code style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', wordBreak: 'break-all' }}>
+                  {tempPasswordNotice.temporaryPassword}
+                </code>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: '6px 10px', flexShrink: 0 }}
+                  onClick={() => {
+                    if (navigator?.clipboard?.writeText) {
+                      navigator.clipboard.writeText(tempPasswordNotice.temporaryPassword);
+                      showNotification('Temporary password copied to clipboard.');
+                    }
+                  }}
+                >
+                  Copy
+                </button>
+              </div>
+              <div style={{ fontSize: 12, color: '#991b1b', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, padding: '8px 10px' }}>
+                <strong>Important:</strong> This temporary password is shown only once. Securely communicate it to the intended user; they will be required to change it.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="button" onClick={() => setTempPasswordNotice(null)} className="btn-primary">
+                  Done
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

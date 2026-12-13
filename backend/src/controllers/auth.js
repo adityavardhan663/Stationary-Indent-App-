@@ -4,8 +4,43 @@ const { isConnected } = require('../config/db');
 const User = require('../models/User');
 const { mem } = require('../services/store');
 const { logAction } = require('../services/auditService');
+const { validatePasswordPolicy } = require('../utils/passwordPolicy');
 
-const JWT_SECRET = process.env.JWT_SECRET;
+function buildAuthUserPayload(user) {
+  return {
+    id: user._id,
+    staffId: user.staffId,
+    name: user.name,
+    department: user.department ?? '',
+    departments: Array.isArray(user.departments)
+      ? user.departments
+      : (user.department ? [user.department] : []),
+    role: user.role,
+    available: user.available !== false,
+    mustChangePassword: Boolean(user.mustChangePassword),
+    email: user.email,
+    phone: user.phone,
+    devices: user.devices || []
+  };
+}
+
+function getJwtSecret() {
+  return process.env.JWT_SECRET;
+}
+
+function signAuthToken(user, secret) {
+  const tokenVersion = Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0;
+  return jwt.sign(
+    {
+      id: user._id,
+      staffId: user.staffId,
+      role: user.role,
+      tokenVersion
+    },
+    secret,
+    { expiresIn: '24h' }
+  );
+}
 
 exports.login = async (req, res, next) => {
   try {
@@ -60,39 +95,21 @@ exports.login = async (req, res, next) => {
       }
     }
 
-    const secret = JWT_SECRET || process.env.JWT_SECRET;
+    const secret = getJwtSecret();
     if (!secret) {
       return res.status(500).json({
         message: 'Server authentication configuration error.'
       });
     }
 
-    const token = jwt.sign(
-      { id: user._id, staffId: user.staffId, role: user.role },
-      secret,
-      { expiresIn: '24h' }
-    );
+    const token = signAuthToken(user, secret);
 
     await logAction({ actorId: user._id, action: 'LOGIN_SUCCESS', details: { staffId: user.staffId, role: user.role }, req });
 
     res.json({
       data: {
         token,
-        user: {
-          id: user._id,
-          staffId: user.staffId,
-          name: user.name,
-          department: user.department ?? '',
-          departments: Array.isArray(user.departments)
-            ? user.departments
-            : (user.department ? [user.department] : []),
-          role: user.role,
-          available: user.available !== false,
-          mustChangePassword: Boolean(user.mustChangePassword),
-          email: user.email,
-          phone: user.phone,
-          devices: user.devices || []
-        }
+        user: buildAuthUserPayload(user)
       }
     });
   } catch (err) {
@@ -102,15 +119,17 @@ exports.login = async (req, res, next) => {
 
 exports.changePassword = async (req, res, next) => {
   try {
-    const currentPassword = req.body.oldPassword || req.body.currentPassword;
-    const { newPassword } = req.body;
+    const body = req.body || {};
+    const currentPassword = body.oldPassword !== undefined ? body.oldPassword : body.currentPassword;
+    const { newPassword } = body;
 
-    if (!currentPassword || !newPassword) {
+    if (
+      typeof currentPassword !== 'string' ||
+      currentPassword.length === 0 ||
+      typeof newPassword !== 'string' ||
+      newPassword.length === 0
+    ) {
       return res.status(400).json({ message: 'Current password and new password are required' });
-    }
-
-    if (typeof newPassword !== 'string' || newPassword.length < 8) {
-      return res.status(400).json({ message: 'New password must be at least 8 characters long' });
     }
 
     let user = null;
@@ -122,25 +141,79 @@ exports.changePassword = async (req, res, next) => {
       return res.status(500).json({ message: 'Database connection unavailable in production.' });
     }
 
-    if (!user) {
+    if (!user || !user.active) {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
-    if (!isMatch) {
+    const isCurrentMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!isCurrentMatch) {
       return res.status(400).json({ message: 'Existing password does not match' });
+    }
+
+    const policyCheck = validatePasswordPolicy(newPassword, {
+      forbidDemoPassword: Boolean(user.mustChangePassword)
+    });
+    if (!policyCheck.valid) {
+      return res.status(400).json({ message: policyCheck.message });
+    }
+
+    const isSameAsCurrent = await bcrypt.compare(newPassword, user.passwordHash);
+    if (isSameAsCurrent) {
+      return res.status(400).json({ message: 'New password must be different from your current password.' });
+    }
+
+    const secret = getJwtSecret();
+    if (!secret) {
+      return res.status(500).json({
+        message: 'Server authentication configuration error.'
+      });
     }
 
     const newHash = await bcrypt.hash(newPassword, 10);
     user.passwordHash = newHash;
     user.mustChangePassword = false;
+    user.passwordChangedAt = new Date();
+    user.tokenVersion = (Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0) + 1;
 
     if (isConnected()) {
       await user.save();
     }
 
+    const newToken = signAuthToken(user, secret);
+
     await logAction({ actorId: user._id, action: 'PASSWORD_CHANGE', req });
-    res.json({ data: { message: 'Password changed successfully' } });
+    res.json({
+      data: {
+        message: 'Password changed successfully',
+        token: newToken,
+        user: buildAuthUserPayload(user)
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.logout = async (req, res, next) => {
+  try {
+    let user = null;
+    if (isConnected()) {
+      user = await User.findById(req.user._id);
+    } else if (process.env.NODE_ENV !== 'production') {
+      user = mem.users.find(u => u._id === req.user._id || u.staffId === req.user.staffId);
+    } else {
+      return res.status(500).json({ message: 'Database connection unavailable in production.' });
+    }
+
+    if (user) {
+      user.tokenVersion = (Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0) + 1;
+      if (isConnected()) {
+        await user.save();
+      }
+      await logAction({ actorId: user._id, action: 'LOGOUT', req });
+    }
+
+    res.json({ data: { message: 'Logged out successfully' } });
   } catch (err) {
     next(err);
   }
@@ -163,11 +236,13 @@ exports.getMe = async (req, res, next) => {
 
     const userData = user.toObject ? user.toObject() : { ...user };
     delete userData.passwordHash;
+    delete userData.tokenVersion;
     if (userData.department === undefined) userData.department = '';
     if (!Array.isArray(userData.departments)) {
       userData.departments = userData.department ? [userData.department] : [];
     }
     if (userData.available === undefined) userData.available = true;
+    userData.mustChangePassword = Boolean(userData.mustChangePassword);
 
     res.json({ data: userData });
   } catch (err) {

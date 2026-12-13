@@ -261,6 +261,7 @@ function initMemoryStore() {
 
   mem.users = initialUsers.map(u => ({
     ...u,
+    tokenVersion: 0,
     passwordHash: defaultPasswordHash,
     createdAt: new Date(),
     updatedAt: new Date()

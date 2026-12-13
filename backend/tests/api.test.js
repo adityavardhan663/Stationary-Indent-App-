@@ -231,6 +231,18 @@ test('Stationery Indent Backend API - End-to-End Suite', async (t) => {
       .set('Authorization', `Bearer ${newLoginRes.body.data.token}`)
       .send({ oldPassword: 'BrandNewPassword@2026', newPassword: 'Password@123' });
     assert.strictEqual(resetBackRes.statusCode, 200);
+
+    // Pre-change session token is invalidated; refresh facultyToken for subsequent workflow tests
+    const staleMeRes = await request(app)
+      .get('/api/me')
+      .set('Authorization', `Bearer ${facultyToken}`);
+    assert.strictEqual(staleMeRes.statusCode, 401);
+
+    const refreshLoginRes = await request(app)
+      .post('/api/auth/login')
+      .send({ staffId: 'FAC101', password: 'Password@123' });
+    assert.strictEqual(refreshLoginRes.statusCode, 200);
+    facultyToken = refreshLoginRes.body.data.token;
   });
 
   await t.test('10. Reports - Monthly Summary with Month Filter', async () => {
