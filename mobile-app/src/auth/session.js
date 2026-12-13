@@ -1,8 +1,9 @@
 import React, { createContext, useContext } from 'react';
-import { deleteSecureToken, saveSecureToken } from './storage';
+import { deleteSecureToken, getSecureToken, saveSecureToken } from './storage';
 
 const clearedListeners = new Set();
 const authListeners = new Set();
+const mustChangeListeners = new Set();
 
 export function onSessionCleared(listener) {
   clearedListeners.add(listener);
@@ -15,6 +16,13 @@ export function onSessionAuthenticated(listener) {
   authListeners.add(listener);
   return () => {
     authListeners.delete(listener);
+  };
+}
+
+export function onMustChangePasswordRequired(listener) {
+  mustChangeListeners.add(listener);
+  return () => {
+    mustChangeListeners.delete(listener);
   };
 }
 
@@ -51,6 +59,30 @@ export async function saveAuthenticatedSession(token, user) {
   authListeners.forEach((listener) => {
     try {
       listener(user);
+    } catch (e) {}
+  });
+}
+
+/**
+ * Marks the current session as requiring a mandatory password change without clearing the token.
+ */
+export async function markMustChangePasswordRequired() {
+  try {
+    const stored = await getSecureToken('userProfile');
+    if (stored) {
+      const profile = JSON.parse(stored);
+      if (profile && !profile.mustChangePassword) {
+        profile.mustChangePassword = true;
+        await saveSecureToken('userProfile', JSON.stringify(profile));
+      }
+    }
+  } catch (e) {
+    // Ignore storage update errors
+  }
+
+  mustChangeListeners.forEach((listener) => {
+    try {
+      listener();
     } catch (e) {}
   });
 }

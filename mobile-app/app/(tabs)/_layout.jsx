@@ -175,7 +175,7 @@ function TabsInner({ role }) {
 }
 
 export default function TabLayout() {
-  const { hasSession, sessionEpoch, profileVersion } = useSession();
+  const { hasSession, mustChangePassword, sessionEpoch, profileVersion } = useSession();
   const [ready, setReady] = useState(false);
   const [role, setRole] = useState(null);
 
@@ -201,9 +201,9 @@ export default function TabLayout() {
     return () => {
       mounted = false;
     };
-  }, [hasSession, sessionEpoch, profileVersion]);
+  }, [hasSession, mustChangePassword, sessionEpoch, profileVersion]);
 
-  if (!ready || !hasSession) {
+  if (!ready || !hasSession || mustChangePassword) {
     return <View style={{ flex: 1, backgroundColor: colors.background }} />;
   }
 

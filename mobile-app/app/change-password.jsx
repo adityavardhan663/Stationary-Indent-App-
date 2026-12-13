@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -8,40 +8,39 @@ import {
   KeyboardAvoidingView,
   ScrollView,
   Platform,
-  Alert
+  Alert,
+  BackHandler
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import client from '../src/api/client';
-import { getSecureToken } from '../src/auth/storage';
-import { clearSession, saveAuthenticatedSession } from '../src/auth/session';
+import { getSecureToken, saveSecureToken } from '../src/auth/storage';
+import {
+  clearSession,
+  saveAuthenticatedSession,
+  useSession
+} from '../src/auth/session';
+import {
+  MIN_PASSWORD_LENGTH,
+  MAX_PASSWORD_LENGTH,
+  getPasswordChecklist,
+  validatePasswordPolicy
+} from '../src/auth/passwordPolicy';
 import { colors, radii, spacing, typography, layout } from '../src/theme';
 import Card from '../src/components/Card';
 import PrimaryButton from '../src/components/PrimaryButton';
 import { triggerHaptic } from '../src/utils/haptics';
 
-function getStrengthSummary(pw) {
-  if (!pw) return { label: 'At least 8 characters recommended', color: colors.textDim, score: 0 };
-  let score = 0;
-  if (pw.length >= 8) score += 1;
-  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
-  if (/\d/.test(pw)) score += 1;
-  if (/[^A-Za-z0-9]/.test(pw)) score += 1;
-
-  if (pw.length < 8) {
-    return { label: 'Too short — minimum 8 characters required', color: colors.dangerLight, score };
-  }
-  if (score <= 2) {
-    return { label: 'Fair — add numbers or symbols to strengthen', color: colors.warningLight, score };
-  }
-  if (score === 3) {
-    return { label: 'Good password strength', color: colors.infoLight, score };
-  }
-  return { label: 'Strong password', color: colors.successLight, score };
+function isValidJwtShape(token) {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
+  return parts.length === 3 && parts.every((part) => part.length > 0);
 }
 
 export default function ChangePasswordScreen() {
   const router = useRouter();
-  const [forcedMode, setForcedMode] = useState(false);
+  const { mustChangePassword: sessionForced } = useSession();
+  const [storedForced, setStoredForced] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -51,6 +50,8 @@ export default function ChangePasswordScreen() {
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
+  const forcedMode = Boolean(sessionForced || storedForced);
+
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -58,32 +59,74 @@ export default function ChangePasswordScreen() {
         const stored = await getSecureToken('userProfile');
         if (stored && mounted) {
           const parsed = JSON.parse(stored);
-          setForcedMode(Boolean(parsed?.mustChangePassword));
+          setStoredForced(Boolean(parsed?.mustChangePassword));
         }
       } catch (e) {}
     })();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [sessionForced]);
 
-  const strength = getStrengthSummary(newPassword);
+  // Block hardware back button when password change is mandatory
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== 'android' || !forcedMode) return undefined;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+      return () => sub.remove();
+    }, [forcedMode])
+  );
+
+  const checklist = getPasswordChecklist(newPassword, {
+    currentPassword,
+    confirmPassword,
+    forbidDemoPassword: forcedMode
+  });
+
+  const checklistItems = [
+    {
+      key: 'len',
+      ok: checklist.minLength && checklist.maxLength,
+      label: `${MIN_PASSWORD_LENGTH} to ${MAX_PASSWORD_LENGTH} characters`
+    },
+    { key: 'upper', ok: checklist.hasUpper, label: 'At least 1 uppercase letter (A-Z)' },
+    { key: 'lower', ok: checklist.hasLower, label: 'At least 1 lowercase letter (a-z)' },
+    { key: 'digit', ok: checklist.hasDigit, label: 'At least 1 digit (0-9)' },
+    {
+      key: 'special',
+      ok: checklist.hasSpecial,
+      label: 'At least 1 special character (e.g. @ # $ ! %)'
+    },
+    { key: 'blank', ok: checklist.notBlank, label: 'Cannot be blank or spaces only' },
+    {
+      key: 'diff',
+      ok: newPassword.length > 0 && checklist.differsFromCurrent,
+      label: 'Different from your current password'
+    }
+  ];
+
+  if (forcedMode) {
+    checklistItems.push({
+      key: 'demo',
+      ok: newPassword.length > 0 && checklist.notDemoPassword,
+      label: 'Cannot be the default demo password'
+    });
+  }
 
   const handleSubmit = async () => {
     setErrorMessage('');
 
-    if (!currentPassword || !newPassword || !confirmPassword) {
-      setErrorMessage('Please fill in your current, new, and confirmation passwords.');
+    if (!currentPassword) {
+      setErrorMessage('Current password is required.');
       return;
     }
 
-    if (newPassword.length < 8) {
-      setErrorMessage('New password must be at least 8 characters long.');
-      return;
-    }
-
-    if (newPassword === currentPassword) {
-      setErrorMessage('New password must be different from your current password.');
+    const policyResult = validatePasswordPolicy(newPassword, {
+      currentPassword,
+      forbidDemoPassword: forcedMode
+    });
+    if (!policyResult.valid) {
+      setErrorMessage(policyResult.message);
       return;
     }
 
@@ -94,20 +137,68 @@ export default function ChangePasswordScreen() {
 
     setLoading(true);
     try {
-      await client.post('/auth/change-password', {
+      const res = await client.post('/auth/change-password', {
         oldPassword: currentPassword,
         newPassword
       });
 
-      // Update userProfile flag locally; never store passwords
-      try {
-        const stored = await getSecureToken('userProfile');
-        if (stored) {
-          const profile = JSON.parse(stored);
-          profile.mustChangePassword = false;
-          await saveAuthenticatedSession(null, profile);
-        }
-      } catch (e) {}
+      const replacementToken = res.data?.data?.token;
+      if (!isValidJwtShape(replacementToken)) {
+        // Never keep the old token silently if replacement JWT is missing/invalid
+        await clearSession();
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        Alert.alert(
+          'Session Verification Failed',
+          'Password change completed, but the server did not issue a valid replacement token. Please log in again.',
+          [
+            {
+              text: 'Log In',
+              onPress: () => {
+                if (router.canDismiss?.()) {
+                  router.dismissAll();
+                }
+                router.replace('/login');
+              }
+            }
+          ]
+        );
+        return;
+      }
+
+      // Immediately store the replacement token so any subsequent call uses it
+      await saveSecureToken('authToken', replacementToken.trim());
+
+      let updatedProfile = res.data?.data?.user ? { ...res.data.data.user } : null;
+      if (!updatedProfile) {
+        try {
+          const meRes = await client.get('/auth/me');
+          updatedProfile = meRes.data?.data || meRes.data?.user || null;
+        } catch (meErr) {}
+      }
+
+      if (!updatedProfile) {
+        try {
+          const stored = await getSecureToken('userProfile');
+          if (stored) {
+            updatedProfile = JSON.parse(stored);
+          }
+        } catch (e) {}
+      }
+
+      if (updatedProfile) {
+        updatedProfile = {
+          ...updatedProfile,
+          id: updatedProfile.id || updatedProfile._id,
+          mustChangePassword: false
+        };
+      } else {
+        updatedProfile = { mustChangePassword: false };
+      }
+
+      await saveAuthenticatedSession(replacementToken.trim(), updatedProfile);
+      setStoredForced(false);
 
       setCurrentPassword('');
       setNewPassword('');
@@ -121,7 +212,7 @@ export default function ChangePasswordScreen() {
           {
             text: 'Continue',
             onPress: () => {
-              if (forcedMode) {
+              if (forcedMode || !router.canGoBack?.()) {
                 router.replace('/(tabs)');
               } else {
                 router.back();
@@ -131,8 +222,10 @@ export default function ChangePasswordScreen() {
         ]
       );
     } catch (err) {
+      const serverMsg = err.response?.data?.message;
       setErrorMessage(
-        err.response?.data?.message || 'Could not update password. Please verify your current password.'
+        serverMsg ||
+          'Could not update password. Please verify your current password and try again.'
       );
     } finally {
       setLoading(false);
@@ -165,7 +258,7 @@ export default function ChangePasswordScreen() {
           <Text style={styles.title}>Change Password</Text>
           <Text style={styles.subtitle}>
             {forcedMode
-              ? 'Your administrator created this account with a temporary password. You must set a new password before continuing.'
+              ? 'Your account requires a password update before you can access the portal.'
               : 'Update your account password to keep your portal access secure.'}
           </Text>
 
@@ -198,10 +291,12 @@ export default function ChangePasswordScreen() {
                 placeholderTextColor={colors.textDim}
                 secureTextEntry={!showCurrent}
                 autoCapitalize="none"
+                autoCorrect={false}
               />
               <TouchableOpacity
                 style={styles.toggleBtn}
-                onPress={() => setShowCurrent(!showCurrent)}>
+                onPress={() => setShowCurrent(!showCurrent)}
+                accessibilityLabel={showCurrent ? 'Hide current password' : 'Show current password'}>
                 <Text style={styles.toggleText}>{showCurrent ? 'Hide' : 'Show'}</Text>
               </TouchableOpacity>
             </View>
@@ -218,20 +313,42 @@ export default function ChangePasswordScreen() {
                   setNewPassword(v);
                   setErrorMessage('');
                 }}
-                placeholder="Minimum 8 characters"
+                placeholder={`Minimum ${MIN_PASSWORD_LENGTH} characters`}
                 placeholderTextColor={colors.textDim}
                 secureTextEntry={!showNew}
                 autoCapitalize="none"
+                autoCorrect={false}
               />
               <TouchableOpacity
                 style={styles.toggleBtn}
-                onPress={() => setShowNew(!showNew)}>
+                onPress={() => setShowNew(!showNew)}
+                accessibilityLabel={showNew ? 'Hide new password' : 'Show new password'}>
                 <Text style={styles.toggleText}>{showNew ? 'Hide' : 'Show'}</Text>
               </TouchableOpacity>
             </View>
-            <Text style={[styles.strengthHint, { color: strength.color }]}>
-              {strength.label}
-            </Text>
+
+            {/* Live Policy Checklist */}
+            <View style={styles.checklistBox}>
+              <Text style={styles.checklistHeading}>Password Requirements</Text>
+              {checklistItems.map((rule) => (
+                <View key={rule.key} style={styles.checkRow}>
+                  <Text
+                    style={[
+                      styles.checkMark,
+                      rule.ok ? styles.checkMarkOk : styles.checkMarkPending
+                    ]}>
+                    {rule.ok ? '✓' : '○'}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.checkLabel,
+                      rule.ok ? styles.checkLabelOk : styles.checkLabelPending
+                    ]}>
+                    {rule.label}
+                  </Text>
+                </View>
+              ))}
+            </View>
           </View>
 
           {/* Confirm New Password */}
@@ -249,25 +366,24 @@ export default function ChangePasswordScreen() {
                 placeholderTextColor={colors.textDim}
                 secureTextEntry={!showConfirm}
                 autoCapitalize="none"
+                autoCorrect={false}
               />
               <TouchableOpacity
                 style={styles.toggleBtn}
-                onPress={() => setShowConfirm(!showConfirm)}>
+                onPress={() => setShowConfirm(!showConfirm)}
+                accessibilityLabel={showConfirm ? 'Hide confirm password' : 'Show confirm password'}>
                 <Text style={styles.toggleText}>{showConfirm ? 'Hide' : 'Show'}</Text>
               </TouchableOpacity>
             </View>
             {confirmPassword.length > 0 && (
               <Text
                 style={[
-                  styles.strengthHint,
+                  styles.matchHint,
                   {
-                    color:
-                      confirmPassword === newPassword
-                        ? colors.successLight
-                        : colors.dangerLight
+                    color: checklist.matchesConfirm ? colors.successLight : colors.dangerLight
                   }
                 ]}>
-                {confirmPassword === newPassword ? '✓ Passwords match' : '✕ Passwords do not match'}
+                {checklist.matchesConfirm ? '✓ Passwords match' : '✕ Passwords do not match'}
               </Text>
             )}
           </View>
@@ -281,11 +397,11 @@ export default function ChangePasswordScreen() {
 
           {forcedMode ? (
             <TouchableOpacity style={styles.secondaryLink} onPress={handleLogout} disabled={loading}>
-              <Text style={styles.logoutLinkText}>Log Out & Switch Account</Text>
+              <Text style={styles.logoutLinkText}>Log Out &amp; Switch Account</Text>
             </TouchableOpacity>
           ) : (
             <TouchableOpacity style={styles.secondaryLink} onPress={() => router.back()} disabled={loading}>
-              <Text style={styles.cancelLinkText}>Cancel & Return</Text>
+              <Text style={styles.cancelLinkText}>Cancel &amp; Return</Text>
             </TouchableOpacity>
           )}
         </Card>
@@ -402,7 +518,50 @@ const styles = StyleSheet.create({
     fontSize: typography.sm,
     fontWeight: '700'
   },
-  strengthHint: {
+  checklistBox: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.backgroundElevated,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle
+  },
+  checklistHeading: {
+    color: colors.textMuted,
+    fontSize: typography.xs,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+    marginBottom: spacing.xs
+  },
+  checkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 2
+  },
+  checkMark: {
+    width: 18,
+    fontSize: typography.xs,
+    fontWeight: '800'
+  },
+  checkMarkOk: {
+    color: colors.successLight
+  },
+  checkMarkPending: {
+    color: colors.textDim
+  },
+  checkLabel: {
+    flex: 1,
+    fontSize: typography.xs
+  },
+  checkLabelOk: {
+    color: colors.successLight,
+    fontWeight: '600'
+  },
+  checkLabelPending: {
+    color: colors.textMuted
+  },
+  matchHint: {
     fontSize: typography.xs,
     marginTop: spacing.xs,
     fontWeight: '600'
