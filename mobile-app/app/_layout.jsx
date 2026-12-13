@@ -7,6 +7,7 @@ import {
   clearSession,
   onSessionCleared,
   onSessionAuthenticated,
+  onMustChangePasswordRequired,
   SessionContext
 } from '../src/auth/session';
 import { colors, spacing, typography } from '../src/theme';
@@ -64,6 +65,13 @@ export default function RootLayout() {
         setProfileVersion((v) => v + 1);
       } catch (err) {
         const status = err.response?.status;
+        const code = err.response?.data?.code;
+        if (status === 403 && code === 'MUST_CHANGE_PASSWORD') {
+          setHasSession(true);
+          setMustChangePassword(true);
+          setServerUnreachable(false);
+          return;
+        }
         if (status === 401 || status === 403 || status === 404) {
           // Invalid token or user no longer exists -> clear everything and go to login
           await clearSession();
@@ -125,9 +133,16 @@ export default function RootLayout() {
       setProfileVersion((v) => v + 1);
     });
 
+    const unsubMustChange = onMustChangePasswordRequired(() => {
+      setHasSession(true);
+      setMustChangePassword(true);
+      setProfileVersion((v) => v + 1);
+    });
+
     return () => {
       unsubClear();
       unsubAuth();
+      unsubMustChange();
     };
   }, [validateSession]);
 
@@ -144,6 +159,9 @@ export default function RootLayout() {
       }
     } else if (mustChangePassword) {
       if (currentTop !== 'change-password') {
+        if (router.canDismiss?.()) {
+          router.dismissAll();
+        }
         router.replace('/change-password');
       }
     } else if (currentTop === 'login') {

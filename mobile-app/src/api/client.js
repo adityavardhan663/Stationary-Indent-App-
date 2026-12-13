@@ -3,7 +3,7 @@ import axios from 'axios';
 import { Platform } from 'react-native';
 import { router } from 'expo-router';
 import { getSecureToken } from '../auth/storage';
-import { clearSession } from '../auth/session';
+import { clearSession, markMustChangePasswordRequired } from '../auth/session';
 
 // Your laptop's IP can be configured through EXPO_PUBLIC_DEV_IP.
 // The fallback is your previously configured laptop IP.
@@ -36,6 +36,8 @@ client.interceptors.request.use(
 
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
+    } else if (config.headers?.Authorization) {
+      delete config.headers.Authorization;
     }
 
     return config;
@@ -46,12 +48,16 @@ client.interceptors.request.use(
 );
 
 let isRedirectingToLogin = false;
+let isRedirectingToChangePassword = false;
 
 client.interceptors.response.use(
   (response) => response,
   async (error) => {
-    if (error.response && error.response.status === 401) {
-      const url = error.config?.url || '';
+    const status = error.response?.status;
+    const code = error.response?.data?.code;
+    const url = error.config?.url || '';
+
+    if (status === 401) {
       const isLoginRequest = url.includes('/auth/login');
 
       if (!isLoginRequest && !isRedirectingToLogin) {
@@ -73,6 +79,32 @@ client.interceptors.response.use(
         } finally {
           setTimeout(() => {
             isRedirectingToLogin = false;
+          }, 1000);
+        }
+      }
+    } else if (status === 403 && code === 'MUST_CHANGE_PASSWORD') {
+      const isAllowedFlow =
+        url.includes('/auth/change-password') ||
+        url.includes('/change-password') ||
+        url.includes('/auth/logout') ||
+        url.includes('/logout');
+
+      if (!isAllowedFlow && !isRedirectingToChangePassword) {
+        isRedirectingToChangePassword = true;
+
+        try {
+          await markMustChangePasswordRequired();
+        } catch (e) {
+          // Ignore profile update errors
+        }
+
+        try {
+          router.replace('/change-password');
+        } catch (e) {
+          // Ignore navigation errors
+        } finally {
+          setTimeout(() => {
+            isRedirectingToChangePassword = false;
           }, 1000);
         }
       }
