@@ -76,3 +76,19 @@ To inspect legacy or mismatched department data in MongoDB without modifying any
 npm run report:departments --prefix backend
 ```
 This read-only utility connects to the configured database using `.lean()` projections excluding `passwordHash` and `email`, prints the six audit sections (invalid user departments with unit suggestions, invalid HOD placements, duplicate/missing active HODs, faculty/staff without valid units, and invalid indent departments grouped by department/status with in-flight flags), and exits cleanly without performing any writes.
+
+### 5. Password Policy & Mandatory First-Login Enforcement
+- **Password Policy** (`POST /api/auth/change-password` / `POST /api/change-password`):
+  - Accepts `oldPassword` (or `currentPassword`) and `newPassword` for the authenticated user (`protect`).
+  - Requires current password verification before changing.
+  - Enforces **12–128 characters**, non-blank input, and at least one uppercase letter, lowercase letter, digit, and special character.
+  - Rejects password reuse (`newPassword` matching existing `passwordHash`) and blocks setting `Password@123` for accounts with `mustChangePassword: true`.
+  - Sets `mustChangePassword: false`, updates `passwordChangedAt`, increments `tokenVersion` (invalidating previously issued JWT sessions across devices while preserving registered devices), and returns a fresh rotated `token`.
+- **Login & Session Flag**: `POST /api/auth/login` and `GET /api/me` (`GET /api/auth/me`) expose `mustChangePassword` without leaking `passwordHash` or `tokenVersion`.
+- **Feature Flag (`ENFORCE_MUST_CHANGE_PASSWORD=false` by default)**:
+  - Kept disabled by default so mobile/web clients without forced-change UI are not locked out.
+  - When set to `true`, users with `mustChangePassword: true` can access only `GET /api/me` (`/api/auth/me`), `POST /api/change-password` (`/api/auth/change-password`), and `POST /api/logout` (`/api/auth/logout`); protected business routes return `403 { message, code: "MUST_CHANGE_PASSWORD" }`.
+- **Safe Activation Sequence**:
+  1. Mobile app (Person A) & Admin Web clients read `user.mustChangePassword` on login/`/me` and guide users through `POST /api/auth/change-password`, updating their stored Bearer token cleanly.
+  2. Verify end-to-end on staging/test accounts that `mustChangePassword: true` users can change passwords and immediately resume normal access.
+  3. Set `ENFORCE_MUST_CHANGE_PASSWORD=true` on the backend server environment and restart the backend.

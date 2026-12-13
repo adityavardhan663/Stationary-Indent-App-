@@ -17,7 +17,7 @@ const initialUsers = [
   {
     _id: 'u001',
     staffId: 'EMP001',
-    name: 'Dr. Ramesh Sharma (Admin)',
+    name: 'Dr. Ramesh Sharma',
     department: '',
     departments: [],
     role: 'admin',
@@ -31,7 +31,7 @@ const initialUsers = [
   {
     _id: 'u002',
     staffId: 'SK001',
-    name: 'Rajesh Kumar (Storekeeper)',
+    name: 'Rajesh Kumar',
     department: '',
     departments: [],
     role: 'storekeeper',
@@ -59,7 +59,7 @@ const initialUsers = [
   {
     _id: 'u003',
     staffId: 'HOD01',
-    name: 'Dr. Ananya Rao (HOD CSE)',
+    name: 'Dr. Ananya Rao',
     department: 'CSE',
     departments: ['CSE'],
     role: 'hod',
@@ -73,7 +73,7 @@ const initialUsers = [
   {
     _id: 'u007',
     staffId: 'HOD02',
-    name: 'Dr. Vikram Menon (HOD ECE)',
+    name: 'Dr. Vikram Menon',
     department: 'ECE',
     departments: ['ECE'],
     role: 'hod',
@@ -82,6 +82,20 @@ const initialUsers = [
     email: 'hod.ece@college.edu',
     phone: '+91 9876543205',
     devices: [{ deviceId: 'dev-hod-ece', label: 'Pixel 9', approved: true, registeredAt: new Date() }],
+    active: true
+  },
+  {
+    _id: 'u009',
+    staffId: 'F1234',
+    name: 'Aditya Vardhan',
+    department: 'MECH',
+    departments: ['MECH'],
+    role: 'hod',
+    available: true,
+    mustChangePassword: false,
+    email: 'hod.mech@college.edu',
+    phone: '+91 9876543207',
+    devices: [{ deviceId: 'dev-hod-mech', label: 'Office Phone', approved: true, registeredAt: new Date() }],
     active: true
   },
   {
@@ -247,6 +261,7 @@ function initMemoryStore() {
 
   mem.users = initialUsers.map(u => ({
     ...u,
+    tokenVersion: 0,
     passwordHash: defaultPasswordHash,
     createdAt: new Date(),
     updatedAt: new Date()
@@ -342,9 +357,38 @@ function initMemoryStore() {
 // Populate development in-memory store immediately on module load
 initMemoryStore();
 
-// Idempotent seeding for MongoDB Atlas / local MongoDB
-async function seedDatabase() {
-  if (!isConnected()) {
+function sameStringArray(a, b) {
+  const arrA = Array.isArray(a) ? a : [];
+  const arrB = Array.isArray(b) ? b : [];
+  return arrA.length === arrB.length && arrA.every((v, i) => v === arrB[i]);
+}
+
+function findSeedUserMismatches(existing, expected) {
+  const mismatches = [];
+  const existingDept = existing.department ?? '';
+  const expectedDept = expected.department ?? '';
+  const existingDepts = Array.isArray(existing.departments) ? existing.departments : [];
+  const expectedDepts = Array.isArray(expected.departments) ? expected.departments : [];
+
+  if (existing.role !== expected.role) {
+    mismatches.push({ field: 'role', current: existing.role, expected: expected.role });
+  }
+  if (existingDept !== expectedDept) {
+    mismatches.push({ field: 'department', current: existingDept, expected: expectedDept });
+  }
+  if (!sameStringArray(existingDepts, expectedDepts)) {
+    mismatches.push({ field: 'departments', current: [...existingDepts], expected: [...expectedDepts] });
+  }
+  return mismatches;
+}
+
+// Idempotent seeding for MongoDB Atlas / local MongoDB (never overwrites existing records)
+async function seedDatabase(options = {}) {
+  const UserModel = options.UserModel || User;
+  const ItemModel = options.ItemModel || Item;
+  const checkConnected = options.checkConnected || isConnected;
+
+  if (!checkConnected()) {
     throw new Error('Cannot seed database: MongoDB is not connected.');
   }
 
@@ -352,12 +396,15 @@ async function seedDatabase() {
 
   let usersCreated = 0;
   let usersSkipped = 0;
+  let usersMatched = 0;
+  let usersMismatched = 0;
+  const mismatches = [];
 
   for (const userDef of initialUsers) {
-    const existing = await User.findOne({ staffId: userDef.staffId });
+    const existing = await UserModel.findOne({ staffId: userDef.staffId });
     if (!existing) {
       const { _id, ...userData } = userDef;
-      await User.create({
+      await UserModel.create({
         ...userData,
         passwordHash: defaultPasswordHash
       });
@@ -365,7 +412,16 @@ async function seedDatabase() {
       console.log(`[Seed] Created demo user: ${userDef.staffId} (${userDef.role})`);
     } else {
       usersSkipped++;
-      console.log(`[Seed] Demo user ${userDef.staffId} already exists, skipping.`);
+      const fieldDiffs = findSeedUserMismatches(existing, userDef);
+      if (fieldDiffs.length === 0) {
+        usersMatched++;
+        console.log(`[Seed] Existing user ${userDef.staffId} matches authoritative assignment.`);
+      } else {
+        usersMismatched++;
+        mismatches.push({ staffId: userDef.staffId, diffs: fieldDiffs });
+        const summary = fieldDiffs.map(d => d.field).join(', ');
+        console.warn(`[Seed Mismatch] Existing user ${userDef.staffId} differs on [${summary}]; leaving database record unchanged.`);
+      }
     }
   }
 
@@ -373,10 +429,10 @@ async function seedDatabase() {
   let itemsSkipped = 0;
 
   for (const itemDef of initialItems) {
-    const existing = await Item.findOne({ code: itemDef.code });
+    const existing = await ItemModel.findOne({ code: itemDef.code });
     if (!existing) {
       const { _id, ...itemData } = itemDef;
-      await Item.create(itemData);
+      await ItemModel.create(itemData);
       itemsCreated++;
       console.log(`[Seed] Created stationery item: ${itemDef.code} - ${itemDef.name}`);
     } else {
@@ -388,6 +444,9 @@ async function seedDatabase() {
   return {
     usersCreated,
     usersSkipped,
+    usersMatched,
+    usersMismatched,
+    mismatches,
     itemsCreated,
     itemsSkipped
   };
@@ -395,6 +454,8 @@ async function seedDatabase() {
 
 module.exports = {
   mem,
+  initialUsers,
+  findSeedUserMismatches,
   initMemoryStore,
   seedDatabase,
   initSeed: seedDatabase

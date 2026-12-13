@@ -7,6 +7,7 @@ const { logAction } = require('../services/auditService');
 const { notifyHodAvailabilityChanged } = require('../services/notificationService');
 const { isValidRole } = require('../config/roles');
 const { normalizeUserPlacement } = require('../utils/userPlacement');
+const { validatePasswordPolicy, generateTemporaryPassword } = require('../utils/passwordPolicy');
 
 async function hasActiveHodConflict(department, excludeUserId = null) {
   if (!department) return false;
@@ -31,9 +32,9 @@ exports.getUsers = async (req, res, next) => {
   try {
     let users = [];
     if (isConnected()) {
-      users = await User.find().select('-passwordHash').sort({ name: 1 });
+      users = await User.find().select('-passwordHash -tokenVersion').sort({ name: 1 });
     } else {
-      users = mem.users.map(({ passwordHash, ...u }) => u);
+      users = mem.users.map(({ passwordHash, tokenVersion, temporaryPassword, ...u }) => u);
     }
     res.json({ data: users });
   } catch (err) {
@@ -65,7 +66,18 @@ exports.createUser = async (req, res, next) => {
       }
     }
 
-    const passwordHash = await bcrypt.hash(tempPassword || 'Password@123', 10);
+    let plainTempPassword;
+    if (tempPassword !== undefined) {
+      const policy = validatePasswordPolicy(tempPassword, { forbidDemoPassword: true });
+      if (!policy.valid) {
+        return res.status(400).json({ message: policy.message });
+      }
+      plainTempPassword = tempPassword;
+    } else {
+      plainTempPassword = generateTemporaryPassword(16);
+    }
+
+    const passwordHash = await bcrypt.hash(plainTempPassword, 10);
 
     let newUser = null;
 
@@ -85,6 +97,7 @@ exports.createUser = async (req, res, next) => {
           phone: phone?.trim(),
           passwordHash,
           mustChangePassword: true,
+          tokenVersion: 0,
           devices: [],
           active: true
         });
@@ -115,6 +128,7 @@ exports.createUser = async (req, res, next) => {
         phone: phone?.trim(),
         passwordHash,
         mustChangePassword: true,
+        tokenVersion: 0,
         devices: [],
         active: true,
         createdAt: new Date(),
@@ -135,8 +149,13 @@ exports.createUser = async (req, res, next) => {
       req
     });
 
-    const { passwordHash: _, ...safeUser } = isConnected() ? newUser.toObject() : newUser;
-    res.status(201).json({ data: safeUser });
+    const { passwordHash: _, tokenVersion: _tv, ...safeUser } = isConnected() ? newUser.toObject() : newUser;
+    res.status(201).json({
+      data: {
+        ...safeUser,
+        temporaryPassword: plainTempPassword
+      }
+    });
   } catch (err) {
     next(err);
   }
@@ -218,7 +237,7 @@ exports.updateUser = async (req, res, next) => {
           id,
           { $set: updates },
           { new: true, runValidators: true }
-        ).select('-passwordHash');
+        ).select('-passwordHash -tokenVersion');
       } catch (err) {
         if (err && err.code === 11000) {
           return res.status(409).json({
@@ -234,7 +253,7 @@ exports.updateUser = async (req, res, next) => {
       const idx = mem.users.findIndex(u => u._id === id);
       if (idx !== -1) {
         mem.users[idx] = { ...mem.users[idx], ...updates, updatedAt: new Date() };
-        const { passwordHash, ...safe } = mem.users[idx];
+        const { passwordHash, tokenVersion, temporaryPassword, ...safe } = mem.users[idx];
         user = safe;
       }
     }
@@ -319,9 +338,24 @@ exports.approveDevice = async (req, res, next) => {
 exports.resetPassword = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { tempPassword } = req.body;
-    const newPass = tempPassword || 'Password@123';
-    const hash = await bcrypt.hash(newPass, 10);
+    const { tempPassword } = req.body || {};
+
+    if (isConnected() && !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid user ID format' });
+    }
+
+    let plainTempPassword;
+    if (tempPassword !== undefined) {
+      const policy = validatePasswordPolicy(tempPassword, { forbidDemoPassword: true });
+      if (!policy.valid) {
+        return res.status(400).json({ message: policy.message });
+      }
+      plainTempPassword = tempPassword;
+    } else {
+      plainTempPassword = generateTemporaryPassword(16);
+    }
+
+    const hash = await bcrypt.hash(plainTempPassword, 10);
 
     let user = null;
     if (isConnected()) {
@@ -334,6 +368,7 @@ exports.resetPassword = async (req, res, next) => {
 
     user.passwordHash = hash;
     user.mustChangePassword = true;
+    user.tokenVersion = (Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0) + 1;
 
     if (isConnected()) await user.save();
 
@@ -344,7 +379,13 @@ exports.resetPassword = async (req, res, next) => {
       req
     });
 
-    res.json({ data: { message: `Temporary password set to: ${newPass}` } });
+    res.json({
+      data: {
+        message: 'Temporary password generated and set successfully. Share it securely; it is shown only once.',
+        temporaryPassword: plainTempPassword,
+        mustChangePassword: true
+      }
+    });
   } catch (err) {
     next(err);
   }

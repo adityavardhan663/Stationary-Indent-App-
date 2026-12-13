@@ -44,21 +44,60 @@ Authentication is handled via Bearer JWT in the `Authorization` header:
 }
 ```
 
-### POST /api/auth/change-password
-* **Access**: Authenticated (Any role)
-* **Request Body**:
-```json
-{
-  "oldPassword": "Password@123",
-  "newPassword": "NewPassword@456"
-}
-```
+### POST /api/auth/logout
+* **Access**: Authenticated (Any role) (also mounted at `/api/logout`)
+* **Purpose**: Increments the user's `tokenVersion` so existing Bearer JWTs issued for that account are invalidated immediately.
 * **Success Response (200 OK)**:
 ```json
 {
   "data": {
-    "message": "Password updated successfully"
+    "message": "Logged out successfully"
   }
+}
+```
+
+### POST /api/auth/change-password
+* **Access**: Authenticated (Any role) (also mounted at `/api/change-password`)
+* **Password Policy**:
+  * `newPassword` must be `12` to `128` characters long and non-blank.
+  * Must include at least one uppercase letter, lowercase letter, digit, and special character.
+  * Cannot match the user's current password.
+  * Users with `mustChangePassword: true` cannot set `Password@123`.
+* **Request Body** (`oldPassword` or `currentPassword`):
+```json
+{
+  "oldPassword": "TempReconcile#2026",
+  "newPassword": "Individual@User2026!"
+}
+```
+* **Success Response (200 OK)** *(clears `mustChangePassword`, increments `tokenVersion` to invalidate prior JWTs, and returns a fresh rotated `token`)*:
+```json
+{
+  "data": {
+    "message": "Password changed successfully",
+    "token": "eyJhbGciOi...",
+    "user": {
+      "id": "u007",
+      "staffId": "HOD02",
+      "name": "Dr. Vikram Menon",
+      "department": "ECE",
+      "departments": ["ECE"],
+      "role": "hod",
+      "available": true,
+      "mustChangePassword": false
+    }
+  }
+}
+```
+
+### First-Login Password Enforcement (`ENFORCE_MUST_CHANGE_PASSWORD`)
+* Controlled by `ENFORCE_MUST_CHANGE_PASSWORD` (default `false` — disabled).
+* When `false`, users with `mustChangePassword: true` receive the flag on `POST /api/auth/login` and `GET /api/me`, and retain full access until clients adopt the flow.
+* When `true`, authenticated users with `mustChangePassword: true` are restricted to `GET /api/me` (`/api/auth/me`), `POST /api/change-password` (`/api/auth/change-password`), and `POST /api/logout` (`/api/auth/logout`). All other protected business endpoints respond with **403 Forbidden**:
+```json
+{
+  "message": "Password change required before accessing this resource.",
+  "code": "MUST_CHANGE_PASSWORD"
 }
 ```
 
@@ -75,6 +114,7 @@ Authentication is handled via Bearer JWT in the `Authorization` header:
     "departments": ["CSE", "AIDS"],
     "role": "faculty",
     "available": true,
+    "mustChangePassword": false,
     "email": "aditya.v@college.edu",
     "phone": "+91 9876543210",
     "devices": [
@@ -158,6 +198,40 @@ Authentication is handled via Bearer JWT in the `Authorization` header:
     "message": "Device registered and pending administrator approval",
     "deviceId": "dev-phone-9912",
     "approved": false
+  }
+}
+```
+
+### POST /api/users
+* **Access**: `admin`
+* **Purpose**: Creates a user account with role/department placement validation, `mustChangePassword: true`, and a cryptographically random 16-character temporary password (if `tempPassword` is omitted; explicit `tempPassword` must satisfy the 12-character password policy and cannot be `Password@123`).
+* **Success Response (201 Created)** *(returns `temporaryPassword` once; never stored in plaintext or returned in `GET /api/users` / `GET /api/me`)*:
+```json
+{
+  "data": {
+    "_id": "u1797...",
+    "staffId": "AO02",
+    "name": "Second AO",
+    "role": "ao",
+    "department": "",
+    "departments": [],
+    "mustChangePassword": true,
+    "temporaryPassword": "<one-time-generated-temp-password>"
+  }
+}
+```
+
+### POST /api/users/:id/reset-password
+* **Access**: `admin`
+* **Purpose**: Generates a new CSPRNG temporary password (or validates an explicit `tempPassword`), sets `mustChangePassword: true`, increments `tokenVersion` (invalidating existing JWTs), preserves registered devices, and logs `PASSWORD_RESET_ADMIN`.
+* **Request Body**: `{}` (or `{ "tempPassword": "<12+ char password>" }`)
+* **Success Response (200 OK)**:
+```json
+{
+  "data": {
+    "message": "Temporary password generated and set successfully. Share it securely; it is shown only once.",
+    "temporaryPassword": "<one-time-generated-temp-password>",
+    "mustChangePassword": true
   }
 }
 ```

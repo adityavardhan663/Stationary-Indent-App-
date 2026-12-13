@@ -18,6 +18,7 @@ import {
   Loader2
 } from 'lucide-react';
 import LoginPage from './components/LoginPage';
+import ForcePasswordChangePage from './components/ForcePasswordChangePage';
 import IssueQueue from './components/IssueQueue';
 import {
   isAllowedDashboardRole,
@@ -26,7 +27,25 @@ import {
   resolveTabForUrl,
   UNAUTHORIZED_MESSAGE
 } from './utils/authAccess';
+import {
+  requiresPasswordChange,
+  performLogout,
+  isMustChangePasswordResponse,
+  createTempPasswordNotice
+} from './utils/sessionSecurity';
 import { getDeviceActionKey, updateDeviceApproval } from './utils/deviceApi';
+import {
+  DEFAULT_ACADEMIC_UNITS,
+  DEFAULT_NON_ACADEMIC_UNITS,
+  ROLE_OPTIONS,
+  roleRequiresDepartment,
+  getInitialCreateUserForm,
+  toEditUserForm,
+  buildCreateUserPayload,
+  buildEditUserPayload,
+  computeHodCoverage,
+  formatUserDepartments
+} from './utils/userManagement';
 import {
   normalizeIndentUrgency,
   getUrgencyBadgeStyle,
@@ -51,10 +70,20 @@ export default function App() {
   const inFlightDeviceKeysRef = useRef(new Set());
 
   // Form states
+  const [unitCatalog, setUnitCatalog] = useState({
+    academic: DEFAULT_ACADEMIC_UNITS,
+    nonAcademic: DEFAULT_NON_ACADEMIC_UNITS
+  });
   const [newItemModal, setNewItemModal] = useState(false);
   const [newItem, setNewItem] = useState({ name: '', code: '', category: 'Writing', unit: 'box', stock: 20, reorderLevel: 5, maxPerIndent: 5 });
   const [newUserModal, setNewUserModal] = useState(false);
-  const [newUser, setNewUser] = useState({ staffId: '', name: '', department: 'Computer Science', role: 'faculty', email: '', phone: '' });
+  const [newUser, setNewUser] = useState(() => getInitialCreateUserForm());
+  const [createUserError, setCreateUserError] = useState('');
+  const [editUserTarget, setEditUserTarget] = useState(null);
+  const [editUserForm, setEditUserForm] = useState(null);
+  const [editUserError, setEditUserError] = useState('');
+  const [tempPasswordNotice, setTempPasswordNotice] = useState(null);
+  const logoutInFlightRef = useRef(false);
   const [stockInForm, setStockInForm] = useState({ itemId: '', quantity: 10, reference: 'INV-2026-901', supplier: 'Central Stationery Depot' });
   const [searchFilter, setSearchFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -84,6 +113,7 @@ export default function App() {
     setLowStock([]);
     setAuditLogs([]);
     setUsersList([]);
+    setTempPasswordNotice(null);
     setPendingDeviceKeys({});
     inFlightDeviceKeysRef.current.clear();
     setActiveTab('dashboard');
@@ -117,13 +147,24 @@ export default function App() {
               clearSession(UNAUTHORIZED_MESSAGE);
               return;
             }
-            const user = { ...json.data, token: storedToken };
-            const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+            const user = {
+              ...json.data,
+              mustChangePassword: Boolean(json.data.mustChangePassword),
+              token: storedToken
+            };
+            localStorage.setItem('stationery_user', JSON.stringify(user));
             setAuthError('');
             setCurrentUser(user);
-            setActiveTab(resolvedTab);
-            if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
-              window.history.replaceState(null, '', `/${resolvedTab}`);
+            if (requiresPasswordChange(user)) {
+              if (window.location.pathname !== '/change-password') {
+                window.history.replaceState(null, '', '/change-password');
+              }
+            } else {
+              const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+              setActiveTab(resolvedTab);
+              if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
+                window.history.replaceState(null, '', `/${resolvedTab}`);
+              }
             }
           } else {
             clearSession('');
@@ -150,12 +191,22 @@ export default function App() {
       return;
     }
 
-    const userSession = { ...user, token };
+    const normalizedUser = { ...user, mustChangePassword: Boolean(user?.mustChangePassword) };
+    const userSession = { ...normalizedUser, token };
     localStorage.setItem('stationery_token', token);
-    localStorage.setItem('stationery_user', JSON.stringify(user));
-    const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
+    localStorage.setItem('stationery_user', JSON.stringify(normalizedUser));
     setAuthError('');
     setCurrentUser(userSession);
+
+    if (requiresPasswordChange(userSession)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      showNotification('Password change required before accessing dashboard.', 'error');
+      return;
+    }
+
+    const resolvedTab = resolveTabForUrl(window.location.pathname, user.role);
     setActiveTab(resolvedTab);
     if (resolvedTab && window.location.pathname !== `/${resolvedTab}`) {
       window.history.replaceState(null, '', `/${resolvedTab}`);
@@ -163,12 +214,38 @@ export default function App() {
     showNotification(`Welcome, ${user.name} (${user.role.toUpperCase()})`);
   };
 
-  // Logout handler
-  const handleLogout = () => {
-    clearSession('');
+  // Handler after mandatory password change succeeds (stores replacement JWT cleanly)
+  const handlePasswordChanged = ({ token, user }) => {
+    const normalizedUser = { ...user, mustChangePassword: Boolean(user?.mustChangePassword) };
+    const userSession = { ...normalizedUser, token };
+    localStorage.setItem('stationery_token', token);
+    localStorage.setItem('stationery_user', JSON.stringify(normalizedUser));
+    setCurrentUser(userSession);
+    const defaultTab = getDefaultTabId(normalizedUser.role) || 'queue';
+    setActiveTab(defaultTab);
+    if (window.location.pathname !== `/${defaultTab}`) {
+      window.history.replaceState(null, '', `/${defaultTab}`);
+    }
+    showNotification('Password updated successfully!');
+  };
+
+  // Logout handler (calls backend /auth/logout to invalidate tokenVersion, then clears local state)
+  const handleLogout = async () => {
+    await performLogout({
+      token: currentUser?.token,
+      apiBase: API_BASE,
+      inFlightRef: logoutInFlightRef,
+      clearLocalSession: () => clearSession('')
+    });
   };
 
   const navigateToTab = (tabId) => {
+    if (requiresPasswordChange(currentUser)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      return;
+    }
     const allowed = getAllowedTabIds(currentUser?.role);
     if (!allowed.includes(tabId)) {
       const fallback = getDefaultTabId(currentUser?.role);
@@ -186,14 +263,35 @@ export default function App() {
     }
   };
 
-  // Safe fetch wrapper that handles 401 unauthenticated responses
+  // Safe fetch wrapper that handles 401 and 403 MUST_CHANGE_PASSWORD responses
   const authFetch = async (url, options = {}) => {
     const headers = { ...getAuthHeaders(), ...(options.headers || {}) };
     const res = await fetch(url, { ...options, headers });
     if (res.status === 401) {
-      handleLogout();
+      clearSession('');
       showNotification('Session expired. Please log in again.', 'error');
       throw new Error('Unauthorized');
+    }
+    if (res.status === 403) {
+      const body = await res.clone().json().catch(() => null);
+      if (isMustChangePasswordResponse(res.status, body)) {
+        setCurrentUser(prev => {
+          if (!prev) return prev;
+          const next = { ...prev, mustChangePassword: true };
+          localStorage.setItem('stationery_user', JSON.stringify(next));
+          return next;
+        });
+        setItems([]);
+        setIndents([]);
+        setLowStock([]);
+        setAuditLogs([]);
+        setUsersList([]);
+        if (typeof window !== 'undefined' && window.location.pathname !== '/change-password') {
+          window.history.replaceState(null, '', '/change-password');
+        }
+        showNotification('Password change required before continuing.', 'error');
+        throw new Error('MUST_CHANGE_PASSWORD');
+      }
     }
     return res;
   };
@@ -231,7 +329,7 @@ export default function App() {
         }
       }
 
-      // 4. Fetch audit logs and users list (Admin only)
+      // 4. Fetch audit logs, users list, and units catalog (Admin only)
       if (userRole === 'admin') {
         const auditRes = await authFetch(`${API_BASE}/audit`);
         if (auditRes.ok) {
@@ -244,9 +342,20 @@ export default function App() {
           const data = await usersRes.json();
           setUsersList(data.data || []);
         }
+
+        const unitsRes = await authFetch(`${API_BASE}/units`);
+        if (unitsRes.ok) {
+          const data = await unitsRes.json();
+          if (data?.data?.academic && data?.data?.nonAcademic) {
+            setUnitCatalog({
+              academic: data.data.academic,
+              nonAcademic: data.data.nonAcademic
+            });
+          }
+        }
       }
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      if (err.message !== 'Unauthorized' && err.message !== 'MUST_CHANGE_PASSWORD') {
         console.warn('Backend sync warning:', err.message);
       }
     } finally {
@@ -254,9 +363,9 @@ export default function App() {
     }
   };
 
-  // Sync data whenever currentUser changes
+  // Sync data whenever currentUser changes (only after mandatory password change is resolved)
   useEffect(() => {
-    if (currentUser?.token) {
+    if (currentUser?.token && !requiresPasswordChange(currentUser)) {
       fetchData();
     }
   }, [currentUser]);
@@ -270,6 +379,19 @@ export default function App() {
         window.history.replaceState(null, '', '/login');
       }
       return;
+    }
+
+    if (requiresPasswordChange(currentUser)) {
+      if (window.location.pathname !== '/change-password') {
+        window.history.replaceState(null, '', '/change-password');
+      }
+      const handleForcedPopState = () => {
+        if (window.location.pathname !== '/change-password') {
+          window.history.replaceState(null, '', '/change-password');
+        }
+      };
+      window.addEventListener('popstate', handleForcedPopState);
+      return () => window.removeEventListener('popstate', handleForcedPopState);
     }
 
     const allowed = getAllowedTabIds(currentUser.role);
@@ -462,23 +584,32 @@ export default function App() {
     }
   };
 
-  // Reset password (Admin)
-  const handleResetUserPassword = async (userId, userName) => {
-    if (!window.confirm(`Reset password for ${userName} to default ('Password@123')?`)) return;
+  // Reset password (Admin — generates secure one-time temporary password on backend)
+  const handleResetUserPassword = async (userId, userName, staffId = '') => {
+    if (!window.confirm(`Reset password for ${userName} and generate a new one-time temporary password?`)) return;
     setLoading(true);
     try {
       const res = await authFetch(`${API_BASE}/users/${userId}/reset-password`, {
         method: 'POST',
-        body: JSON.stringify({ tempPassword: 'Password@123' })
+        body: JSON.stringify({})
       });
       const json = await res.json();
       if (res.ok) {
-        showNotification(json.data?.message || `Password reset for ${userName}`);
+        const notice = createTempPasswordNotice({
+          action: 'Password Reset',
+          staffId,
+          name: userName,
+          temporaryPassword: json.data?.temporaryPassword
+        });
+        if (notice) {
+          setTempPasswordNotice(notice);
+        }
+        showNotification(`Temporary password generated for ${userName}`);
       } else {
         showNotification(json.message || 'Password reset failed', 'error');
       }
     } catch (err) {
-      if (err.message !== 'Unauthorized') {
+      if (err.message !== 'Unauthorized' && err.message !== 'MUST_CHANGE_PASSWORD') {
         showNotification('Error resetting password: ' + err.message, 'error');
       }
     } finally {
@@ -486,27 +617,139 @@ export default function App() {
     }
   };
 
+  const openCreateUserModal = (overrides = {}) => {
+    setCreateUserError('');
+    setNewUser(getInitialCreateUserForm(unitCatalog, overrides));
+    setNewUserModal(true);
+  };
+
   // Create User submit (Admin)
   const handleCreateUserSubmit = async (e) => {
     e.preventDefault();
+    setCreateUserError('');
+
+    const { payload, error } = buildCreateUserPayload(newUser, unitCatalog);
+    if (error) {
+      setCreateUserError(error);
+      showNotification(error, 'error');
+      return;
+    }
+
     setLoading(true);
     try {
       const res = await authFetch(`${API_BASE}/users`, {
         method: 'POST',
-        body: JSON.stringify(newUser)
+        body: JSON.stringify(payload)
       });
       const json = await res.json();
       if (res.ok) {
-        showNotification(`User '${newUser.name}' (${newUser.staffId}) created successfully!`);
+        const created = json.data || payload;
+        const notice = createTempPasswordNotice({
+          action: 'New Account Created',
+          staffId: created.staffId || payload.staffId,
+          name: created.name || payload.name,
+          temporaryPassword: created.temporaryPassword
+        });
+        if (notice) {
+          setTempPasswordNotice(notice);
+        }
+        showNotification(`${(created.role || payload.role).toUpperCase()} '${created.name}' (${created.staffId}) created successfully!`);
         setNewUserModal(false);
-        setNewUser({ staffId: '', name: '', department: 'Computer Science', role: 'faculty', email: '', phone: '' });
-        fetchData();
+        setCreateUserError('');
+        setNewUser(getInitialCreateUserForm(unitCatalog));
+        await fetchData();
       } else {
-        showNotification(json.message || 'Could not create user', 'error');
+        const errMsg = json.message || 'Could not create user';
+        setCreateUserError(errMsg);
+        showNotification(errMsg, 'error');
       }
     } catch (err) {
       if (err.message !== 'Unauthorized') {
-        showNotification('User creation error: ' + err.message, 'error');
+        const errMsg = 'User creation error: ' + err.message;
+        setCreateUserError(errMsg);
+        showNotification(errMsg, 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Open Edit User modal (Admin)
+  const openEditUserModal = (user) => {
+    setEditUserError('');
+    setEditUserTarget(user);
+    setEditUserForm(toEditUserForm(user));
+  };
+
+  // Edit User submit (Admin)
+  const handleEditUserSubmit = async (e) => {
+    e.preventDefault();
+    if (!editUserTarget || !editUserForm) return;
+    setEditUserError('');
+
+    const { payload, error } = buildEditUserPayload(editUserTarget, editUserForm, unitCatalog);
+    if (error) {
+      setEditUserError(error);
+      showNotification(error, 'error');
+      return;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      setEditUserTarget(null);
+      setEditUserForm(null);
+      showNotification('No changes made.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await authFetch(`${API_BASE}/users/${editUserTarget._id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload)
+      });
+      const json = await res.json();
+      if (res.ok) {
+        showNotification(`User '${json.data?.name || editUserForm.name}' updated successfully!`);
+        setEditUserTarget(null);
+        setEditUserForm(null);
+        setEditUserError('');
+        await fetchData();
+      } else {
+        const errMsg = json.message || 'Could not update user';
+        setEditUserError(errMsg);
+        showNotification(errMsg, 'error');
+      }
+    } catch (err) {
+      if (err.message !== 'Unauthorized') {
+        const errMsg = 'User update error: ' + err.message;
+        setEditUserError(errMsg);
+        showNotification(errMsg, 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Toggle HOD Availability (Admin)
+  const handleToggleHodAvailability = async (hodUser) => {
+    if (!hodUser) return;
+    const nextAvailable = hodUser.available === false;
+    setLoading(true);
+    try {
+      const res = await authFetch(`${API_BASE}/users/${hodUser._id}/availability`, {
+        method: 'PATCH',
+        body: JSON.stringify({ available: nextAvailable })
+      });
+      const json = await res.json();
+      if (res.ok) {
+        showNotification(`${hodUser.name} (${hodUser.department}) marked ${nextAvailable ? 'Available' : 'Unavailable'}.`);
+        await fetchData();
+      } else {
+        showNotification(json.message || 'Could not update availability', 'error');
+      }
+    } catch (err) {
+      if (err.message !== 'Unauthorized') {
+        showNotification('Availability update error: ' + err.message, 'error');
       }
     } finally {
       setLoading(false);
@@ -530,6 +773,17 @@ export default function App() {
     return <LoginPage onLoginSuccess={handleLoginSuccess} initialError={authError} />;
   }
 
+  // Mandatory password change gate (cannot be bypassed by navigation or refresh)
+  if (requiresPasswordChange(currentUser)) {
+    return (
+      <ForcePasswordChangePage
+        currentUser={currentUser}
+        onPasswordChanged={handlePasswordChanged}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   // Computed state
   const role = (currentUser.role || '').toLowerCase();
   const allowedTabs = getAllowedTabIds(role);
@@ -538,6 +792,10 @@ export default function App() {
   const pendingCounterIndents = sortIssueQueueIndents(
     indents.filter(i => i.status === 'REQUESTED' || i.status === 'APPROVED')
   );
+
+  // Academic department HOD coverage
+  const hodCoverage = computeHodCoverage(usersList, unitCatalog.academic);
+  const allUnits = [...unitCatalog.academic, ...unitCatalog.nonAcademic];
 
   // Indents to display in Requisition History
   const filteredIndents = indents.filter(i => {
@@ -636,7 +894,7 @@ export default function App() {
           <div className="user-info">
             <div className="user-name">{currentUser.name}</div>
             <div className="user-meta">
-              <span>{currentUser.department}</span>
+              <span>{currentUser.department || 'Central Administration'}</span>
               <span>&bull;</span>
               <span>ID: {currentUser.staffId}</span>
             </div>
@@ -909,6 +1167,7 @@ export default function App() {
                 <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
                   <option value="ALL">All Statuses</option>
                   <option value="REQUESTED">REQUESTED</option>
+                  <option value="HOD_APPROVED">HOD_APPROVED</option>
                   <option value="APPROVED">APPROVED</option>
                   <option value="ISSUED">ISSUED</option>
                   <option value="REJECTED">REJECTED</option>
@@ -1000,15 +1259,106 @@ export default function App() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                 <div>
                   <h3 style={{ fontSize: 18 }}>Staff Accounts & Registered Devices</h3>
-                  <p style={{ fontSize: 13, color: '#64748b' }}>Manage user roles and approve mobile biometric hardware tokens</p>
+                  <p style={{ fontSize: 13, color: '#64748b' }}>Manage user roles, academic HOD coverage, multi-department assignments, and device approvals</p>
                 </div>
                 <button
-                  onClick={() => setNewUserModal(true)}
+                  onClick={() => openCreateUserModal()}
                   className="btn-primary"
                   style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Plus size={16} />
                   <span>Add Staff Member</span>
                 </button>
+              </div>
+
+              {/* Academic Department HOD Coverage Dashboard */}
+              <div className="card" style={{ marginBottom: 20 }}>
+                <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <div>
+                    <div className="card-title">Academic Department HOD Coverage</div>
+                    <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                      One active HOD per academic department &bull; Unassigned or unavailable departments route directly to AO review
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="badge badge-approved">
+                      {hodCoverage.coveredCount} / {hodCoverage.totalCount} Covered
+                    </span>
+                    {hodCoverage.missingDepartments.length > 0 && (
+                      <span className="badge badge-rejected">
+                        {hodCoverage.missingDepartments.length} Missing HOD
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div style={{ padding: 16, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))', gap: 12 }}>
+                  {hodCoverage.rows.map(row => {
+                    const isMissing = row.status === 'missing';
+                    const isUnavail = row.status === 'unavailable';
+                    return (
+                      <div
+                        key={row.department}
+                        style={{
+                          border: isMissing ? '1px solid #fca5a5' : (isUnavail ? '1px solid #fcd34d' : '1px solid #bbf7d0'),
+                          background: isMissing ? '#fef2f2' : (isUnavail ? '#fffbeb' : '#f0fdf4'),
+                          borderRadius: 8,
+                          padding: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong style={{ fontSize: 14, color: '#0f172a' }}>{row.department}</strong>
+                          {isMissing && <span className="badge badge-rejected" style={{ fontSize: 11 }}>Missing HOD</span>}
+                          {row.status === 'covered' && <span className="badge badge-issued" style={{ fontSize: 11 }}>Active &bull; Available</span>}
+                          {isUnavail && <span className="badge badge-requested" style={{ fontSize: 11 }}>Unavailable</span>}
+                          {row.status === 'duplicate' && <span className="badge badge-rejected" style={{ fontSize: 11 }}>Duplicate ({row.hods.length})</span>}
+                        </div>
+                        {row.primaryHod ? (
+                          <div style={{ fontSize: 12, color: '#334155' }}>
+                            <div><strong>{row.primaryHod.name}</strong></div>
+                            <div style={{ color: '#64748b' }}>ID: <code>{row.primaryHod.staffId}</code></div>
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 12, color: '#991b1b' }}>
+                            No active HOD assigned
+                          </div>
+                        )}
+                        <div style={{ display: 'flex', gap: 6, marginTop: 'auto', paddingTop: 4 }}>
+                          {isMissing ? (
+                            <button
+                              type="button"
+                              onClick={() => openCreateUserModal({ role: 'hod', department: row.department })}
+                              className="btn-primary"
+                              style={{ fontSize: 11, padding: '4px 10px' }}
+                            >
+                              Assign HOD
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleHodAvailability(row.primaryHod)}
+                                className="btn-secondary"
+                                style={{ fontSize: 11, padding: '4px 8px' }}
+                              >
+                                {isUnavail ? 'Mark Available' : 'Mark Unavailable'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditUserModal(row.primaryHod)}
+                                className="btn-secondary"
+                                style={{ fontSize: 11, padding: '4px 8px' }}
+                              >
+                                Edit
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="card">
@@ -1029,12 +1379,19 @@ export default function App() {
                         <td><code>{u.staffId}</code></td>
                         <td>
                           <strong>{u.name}</strong>
-                          <div style={{ fontSize: 12, color: '#64748b' }}>{u.department} {u.email ? `• ${u.email}` : ''}</div>
+                          <div style={{ fontSize: 12, color: '#64748b' }}>
+                            {formatUserDepartments(u)}{u.email ? ` • ${u.email}` : ''}
+                          </div>
                         </td>
                         <td>
                           <span style={{ textTransform: 'uppercase', fontSize: 12, fontWeight: 700, color: '#2563eb' }}>
                             {u.role}
                           </span>
+                          {u.role === 'hod' && u.available === false && (
+                            <div style={{ marginTop: 4 }}>
+                              <span className="badge badge-requested" style={{ fontSize: 10 }}>Unavailable</span>
+                            </div>
+                          )}
                         </td>
                         <td>
                           <span className={`badge ${u.active ? 'badge-issued' : 'badge-cancelled'}`}>
@@ -1082,12 +1439,22 @@ export default function App() {
                           )}
                         </td>
                         <td>
-                          <button
-                            onClick={() => handleResetUserPassword(u._id, u.name)}
-                            className="btn-secondary"
-                            style={{ fontSize: 12, padding: '4px 10px' }}>
-                            Reset Password
-                          </button>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => openEditUserModal(u)}
+                              className="btn-secondary"
+                              style={{ fontSize: 12, padding: '4px 10px' }}>
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleResetUserPassword(u._id, u.name, u.staffId)}
+                              className="btn-secondary"
+                              style={{ fontSize: 12, padding: '4px 10px' }}>
+                              Reset Password
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1212,12 +1579,17 @@ export default function App() {
       {/* Modal: Add New Staff Member */}
       {newUserModal && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-          <div style={{ background: '#fff', width: 460, borderRadius: 8, overflow: 'hidden' }}>
+          <div style={{ background: '#fff', width: 520, maxHeight: '90vh', overflowY: 'auto', borderRadius: 8 }}>
             <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between' }}>
               <h3 style={{ fontSize: 16 }}>Register New Staff Member</h3>
-              <button onClick={() => setNewUserModal(false)} style={{ background: 'none', fontSize: 16 }}>&times;</button>
+              <button type="button" onClick={() => setNewUserModal(false)} style={{ background: 'none', fontSize: 16 }}>&times;</button>
             </div>
             <form onSubmit={handleCreateUserSubmit} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {createUserError && (
+                <div style={{ padding: '8px 12px', borderRadius: 6, background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', fontSize: 13, fontWeight: 600 }}>
+                  {createUserError}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <div>
                   <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Staff ID</label>
@@ -1225,7 +1597,7 @@ export default function App() {
                     type="text"
                     value={newUser.staffId}
                     onChange={e => setNewUser({ ...newUser, staffId: e.target.value.toUpperCase() })}
-                    placeholder="e.g. FAC103"
+                    placeholder="e.g. FAC103 or AO02"
                     style={{ width: '100%' }}
                     required
                   />
@@ -1234,13 +1606,24 @@ export default function App() {
                   <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Role</label>
                   <select
                     value={newUser.role}
-                    onChange={e => setNewUser({ ...newUser, role: e.target.value })}
+                    onChange={e => {
+                      const nextRole = e.target.value;
+                      setCreateUserError('');
+                      setNewUser(prev => ({
+                        ...prev,
+                        role: nextRole,
+                        department: nextRole === 'hod'
+                          ? (unitCatalog.academic.includes(prev.department) ? prev.department : unitCatalog.academic[0] || 'CSE')
+                          : (roleRequiresDepartment(nextRole) === 'none' ? '' : prev.department),
+                        departments: roleRequiresDepartment(nextRole) === 'multi-any'
+                          ? (Array.isArray(prev.departments) && prev.departments.length > 0 ? prev.departments : [unitCatalog.academic[0] || 'CSE'])
+                          : []
+                      }));
+                    }}
                     style={{ width: '100%' }}>
-                    <option value="faculty">Faculty</option>
-                    <option value="staff">Staff</option>
-                    <option value="hod">HOD</option>
-                    <option value="storekeeper">Storekeeper</option>
-                    <option value="admin">Admin</option>
+                    {ROLE_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -1257,17 +1640,62 @@ export default function App() {
                 />
               </div>
 
-              <div>
-                <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Department</label>
-                <input
-                  type="text"
-                  value={newUser.department}
-                  onChange={e => setNewUser({ ...newUser, department: e.target.value })}
-                  placeholder="e.g. Computer Science & Engineering"
-                  style={{ width: '100%' }}
-                  required
-                />
-              </div>
+              {roleRequiresDepartment(newUser.role) === 'none' ? (
+                <div style={{ fontSize: 12, color: '#475569', background: '#f1f5f9', padding: 10, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                  Department selection is disabled for <strong>{newUser.role.toUpperCase()}</strong> accounts (not required by backend placement rules).
+                </div>
+              ) : roleRequiresDepartment(newUser.role) === 'single-academic' ? (
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>
+                    Academic Department (One Active HOD per Unit)
+                  </label>
+                  <select
+                    value={newUser.department}
+                    onChange={e => setNewUser({ ...newUser, department: e.target.value })}
+                    style={{ width: '100%' }}
+                    required
+                  >
+                    <option value="">-- Select Academic Department --</option>
+                    {unitCatalog.academic.map(unit => {
+                      const activeHod = usersList.find(u => u.role === 'hod' && u.active !== false && u.department === unit);
+                      return (
+                        <option key={unit} value={unit}>
+                          {unit}{activeHod ? ` (Active HOD: ${activeHod.name})` : ' (Missing HOD)'}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 6 }}>
+                    Departments ({(newUser.departments || []).length} selected — choose one or more)
+                  </label>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, padding: 10, border: '1px solid #e2e8f0', borderRadius: 6, background: '#f8fafc' }}>
+                    {allUnits.map(unit => {
+                      const checked = (newUser.departments || []).includes(unit);
+                      return (
+                        <label key={unit} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setNewUser(prev => {
+                                const current = prev.departments || [];
+                                const next = current.includes(unit)
+                                  ? current.filter(d => d !== unit)
+                                  : [...current, unit];
+                                return { ...prev, departments: next, department: next[0] || '' };
+                              });
+                            }}
+                          />
+                          <span>{unit}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <div>
@@ -1292,15 +1720,208 @@ export default function App() {
                 </div>
               </div>
 
-              <div style={{ fontSize: 12, color: '#64748b', background: '#f8fafc', padding: 10, borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                Default initial password will be set to: <code>Password@123</code>.
+              <div style={{ fontSize: 12, color: '#475569', background: '#f8fafc', padding: 10, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                A secure one-time temporary password will be generated automatically and displayed once after creation.
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 10 }}>
                 <button type="button" onClick={() => setNewUserModal(false)} className="btn-secondary">Cancel</button>
-                <button type="submit" className="btn-primary">Create User</button>
+                <button type="submit" disabled={loading} className="btn-primary">Create User</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Edit Existing Staff Member */}
+      {editUserTarget && editUserForm && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
+          <div style={{ background: '#fff', width: 520, maxHeight: '90vh', overflowY: 'auto', borderRadius: 8 }}>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between' }}>
+              <h3 style={{ fontSize: 16 }}>Edit Staff Member ({editUserTarget.staffId})</h3>
+              <button type="button" onClick={() => { setEditUserTarget(null); setEditUserForm(null); }} style={{ background: 'none', fontSize: 16 }}>&times;</button>
+            </div>
+            <form onSubmit={handleEditUserSubmit} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {editUserError && (
+                <div style={{ padding: '8px 12px', borderRadius: 6, background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', fontSize: 13, fontWeight: 600 }}>
+                  {editUserError}
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Staff ID</label>
+                  <input
+                    type="text"
+                    value={editUserForm.staffId}
+                    disabled
+                    style={{ width: '100%', background: '#f1f5f9', color: '#64748b' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Role</label>
+                  <select
+                    value={editUserForm.role}
+                    onChange={e => {
+                      const nextRole = e.target.value;
+                      setEditUserError('');
+                      setEditUserForm(prev => ({
+                        ...prev,
+                        role: nextRole,
+                        department: nextRole === 'hod'
+                          ? (unitCatalog.academic.includes(prev.department) ? prev.department : unitCatalog.academic[0] || 'CSE')
+                          : (roleRequiresDepartment(nextRole) === 'none' ? '' : prev.department),
+                        departments: roleRequiresDepartment(nextRole) === 'multi-any'
+                          ? (Array.isArray(prev.departments) && prev.departments.length > 0 ? prev.departments : [unitCatalog.academic[0] || 'CSE'])
+                          : []
+                      }));
+                    }}
+                    style={{ width: '100%' }}>
+                    {ROLE_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Full Name</label>
+                <input
+                  type="text"
+                  value={editUserForm.name}
+                  onChange={e => setEditUserForm({ ...editUserForm, name: e.target.value })}
+                  style={{ width: '100%' }}
+                  required
+                />
+              </div>
+
+              {roleRequiresDepartment(editUserForm.role) === 'none' ? (
+                <div style={{ fontSize: 12, color: '#475569', background: '#f1f5f9', padding: 10, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                  Department assignment is not applicable for <strong>{editUserForm.role.toUpperCase()}</strong> accounts.
+                </div>
+              ) : roleRequiresDepartment(editUserForm.role) === 'single-academic' ? (
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Academic Department</label>
+                  <select
+                    value={editUserForm.department}
+                    onChange={e => setEditUserForm({ ...editUserForm, department: e.target.value })}
+                    style={{ width: '100%' }}
+                    required
+                  >
+                    <option value="">-- Select Academic Department --</option>
+                    {unitCatalog.academic.map(unit => (
+                      <option key={unit} value={unit}>{unit}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 6 }}>
+                    Departments ({(editUserForm.departments || []).length} selected)
+                  </label>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, padding: 10, border: '1px solid #e2e8f0', borderRadius: 6, background: '#f8fafc' }}>
+                    {allUnits.map(unit => {
+                      const checked = (editUserForm.departments || []).includes(unit);
+                      return (
+                        <label key={unit} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setEditUserForm(prev => {
+                                const current = prev.departments || [];
+                                const next = current.includes(unit)
+                                  ? current.filter(d => d !== unit)
+                                  : [...current, unit];
+                                return { ...prev, departments: next, department: next[0] || '' };
+                              });
+                            }}
+                          />
+                          <span>{unit}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Email</label>
+                  <input
+                    type="email"
+                    value={editUserForm.email}
+                    onChange={e => setEditUserForm({ ...editUserForm, email: e.target.value })}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>Phone</label>
+                  <input
+                    type="tel"
+                    value={editUserForm.phone}
+                    onChange={e => setEditUserForm({ ...editUserForm, phone: e.target.value })}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={editUserForm.active}
+                  onChange={e => setEditUserForm({ ...editUserForm, active: e.target.checked })}
+                />
+                <span>Account Active</span>
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 10 }}>
+                <button type="button" onClick={() => { setEditUserTarget(null); setEditUserForm(null); }} className="btn-secondary">Cancel</button>
+                <button type="submit" disabled={loading} className="btn-primary">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: One-Time Temporary Password Display */}
+      {tempPasswordNotice && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1100 }}>
+          <div style={{ background: '#fff', width: 460, maxWidth: '92vw', borderRadius: 10, overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)' }}>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', background: '#fffbeb', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3 style={{ fontSize: 16, color: '#92400e', margin: 0 }}>{tempPasswordNotice.action} — One-Time Temporary Password</h3>
+              <button type="button" onClick={() => setTempPasswordNotice(null)} style={{ background: 'none', fontSize: 18 }}>&times;</button>
+            </div>
+            <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ fontSize: 13, color: '#334155' }}>
+                Account: <strong>{tempPasswordNotice.name}</strong> (<code>{tempPasswordNotice.staffId}</code>)
+              </div>
+              <div style={{ padding: 12, borderRadius: 8, background: '#f8fafc', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <code style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', wordBreak: 'break-all' }}>
+                  {tempPasswordNotice.temporaryPassword}
+                </code>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: '6px 10px', flexShrink: 0 }}
+                  onClick={() => {
+                    if (navigator?.clipboard?.writeText) {
+                      navigator.clipboard.writeText(tempPasswordNotice.temporaryPassword);
+                      showNotification('Temporary password copied to clipboard.');
+                    }
+                  }}
+                >
+                  Copy
+                </button>
+              </div>
+              <div style={{ fontSize: 12, color: '#991b1b', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, padding: '8px 10px' }}>
+                <strong>Important:</strong> This temporary password is shown only once. Securely communicate it to the intended user; they will be required to change it.
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="button" onClick={() => setTempPasswordNotice(null)} className="btn-primary">
+                  Done
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

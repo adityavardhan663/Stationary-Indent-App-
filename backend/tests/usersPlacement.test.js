@@ -87,6 +87,11 @@ test('Phase 2 - User Model, Placement Validation, HOD Uniqueness & Seed Shape', 
     assert.equal(byId.HOD02.department, 'ECE');
     assert.deepEqual(byId.HOD02.departments, ['ECE']);
 
+    assert.equal(byId.F1234.role, 'hod');
+    assert.equal(byId.F1234.name, 'Aditya Vardhan');
+    assert.equal(byId.F1234.department, 'MECH');
+    assert.deepEqual(byId.F1234.departments, ['MECH']);
+
     assert.equal(byId.FAC101.role, 'faculty');
     assert.equal(byId.FAC101.department, 'CSE');
     assert.deepEqual(byId.FAC101.departments, ['CSE', 'AIDS']);
@@ -229,30 +234,30 @@ test('Phase 2 - User Model, Placement Validation, HOD Uniqueness & Seed Shape', 
     assert.equal(conflictHodUpdate.statusCode, 409);
     assert.equal(conflictHodUpdate.body.message, 'An active Head of Department already exists for CSE.');
 
-    // Creating an active HOD in MECH succeeds, deactivating it allows another, re-activating the first -> 409
-    const mechHod1 = await request(app)
+    // Creating an active HOD in VLSI succeeds, deactivating it allows another, re-activating the first -> 409
+    const vlsiHod1 = await request(app)
       .post('/api/users')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ staffId: 'HOD_MECH1', name: 'Mech HOD 1', role: 'hod', department: 'MECH' });
-    assert.equal(mechHod1.statusCode, 201);
+      .send({ staffId: 'HOD_VLSI1', name: 'VLSI HOD 1', role: 'hod', department: 'VLSI' });
+    assert.equal(vlsiHod1.statusCode, 201);
 
     const deactRes = await request(app)
-      .patch(`/api/users/${mechHod1.body.data._id}`)
+      .patch(`/api/users/${vlsiHod1.body.data._id}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ active: false });
     assert.equal(deactRes.statusCode, 200);
 
-    const mechHod2 = await request(app)
+    const vlsiHod2 = await request(app)
       .post('/api/users')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ staffId: 'HOD_MECH2', name: 'Mech HOD 2', role: 'hod', department: 'MECH' });
-    assert.equal(mechHod2.statusCode, 201);
+      .send({ staffId: 'HOD_VLSI2', name: 'VLSI HOD 2', role: 'hod', department: 'VLSI' });
+    assert.equal(vlsiHod2.statusCode, 201);
 
     const reactRes = await request(app)
-      .patch(`/api/users/${mechHod1.body.data._id}`)
+      .patch(`/api/users/${vlsiHod1.body.data._id}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ active: true });
     assert.equal(reactRes.statusCode, 409);
-    assert.equal(reactRes.body.message, 'An active Head of Department already exists for MECH.');
+    assert.equal(reactRes.body.message, 'An active Head of Department already exists for VLSI.');
   });
 });
